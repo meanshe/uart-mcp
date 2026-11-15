@@ -1,0 +1,388 @@
+// Package config 负责 uart-mcp 的配置加载。
+//
+// 优先级：进程环境变量 > uart-mcp.conf 文件 > 内置默认值。
+// 文件格式：KEY=VALUE，# 行注释，支持 export 前缀、${VAR} 展开与 [段名]。
+// 注意：不剥行内 # 注释，配置文件里禁止写行内注释。
+package config
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/meanshe/uart-mcp/internal/contracts"
+	"github.com/meanshe/uart-mcp/internal/logx"
+)
+
+// Config 是运行期全部可配置项。
+type Config struct {
+	DefaultPort    string
+	DefaultBaud    int
+	DefaultBytesz  int
+	DefaultParity  string
+	DefaultStop    float64
+	FlowControl    string
+	ReadTimeoutS   float64
+	DefaultWaitMS  int
+	MaxReadS       float64
+	MaxWaitMS      int
+	BufferBytes    int
+	MaxSessions    int
+	SessionTTLS    int
+	ReaperInterval int
+	HistorySize    int
+
+	Mode             string
+	RS485RTSActiveHi bool
+	RS485DelayBefore int
+	RS485DelayAfter  int
+
+	ATDefaultTimeoutMS int
+	ATDefaultRetries   int
+	ATRetryIntervalMS  int
+	ATPresetFile       string
+
+	PortsFile   string
+	LogLevel    string
+	LogDir      string
+	MaxLogFrame int
+	MCPBind     string
+	MCPPort     int
+	TokenFile   string
+
+	Presets map[string]contracts.Preset
+}
+
+const (
+	defBaud        = 115200
+	defBytesz      = 8
+	defParity      = "N"
+	defStop        = 1.0
+	defFlow        = "none"
+	defReadTimeout = 1.0
+	defWaitMS      = 1000
+	defMaxReadS    = 60.0
+	defMaxWaitMS   = 30000
+	defBufferBytes = 65536
+	defMaxSessions = 16
+	defSessionTTL  = 900
+	defReaper      = 15
+	defHistory     = 20
+	defMode        = "rs232"
+	defATTimeoutMS = 1000
+	defATRetries   = 0
+	defATRetryMS   = 200
+	defLogLevel    = "info"
+	defMaxLogFrame = 512
+	defMCPBind     = "127.0.0.1"
+	defMCPPort     = 8767
+)
+
+const envPrefix = "UART_MCP_"
+
+func defaults() *Config {
+	return &Config{
+		DefaultBaud: defBaud, DefaultBytesz: defBytesz, DefaultParity: defParity,
+		DefaultStop: defStop, FlowControl: defFlow,
+		ReadTimeoutS: defReadTimeout, DefaultWaitMS: defWaitMS,
+		MaxReadS: defMaxReadS, MaxWaitMS: defMaxWaitMS,
+		BufferBytes: defBufferBytes, MaxSessions: defMaxSessions,
+		SessionTTLS: defSessionTTL, ReaperInterval: defReaper, HistorySize: defHistory,
+		Mode: defMode, RS485RTSActiveHi: true,
+		ATDefaultTimeoutMS: defATTimeoutMS, ATDefaultRetries: defATRetries,
+		ATRetryIntervalMS: defATRetryMS,
+		LogLevel:          defLogLevel, MaxLogFrame: defMaxLogFrame,
+		MCPBind: defMCPBind, MCPPort: defMCPPort,
+		Presets: map[string]contracts.Preset{},
+	}
+}
+
+// confFile 是解析后的配置：顶层键值 + 命名段。
+type confFile struct {
+	kv       map[string]string
+	sections map[string]map[string]string
+}
+
+// Load 加载配置。path 非空时只用该路径；为空时按三个候选路径依次尝试，命中即返回。
+func Load(path string) (*Config, error) {
+	cf, err := loadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c := defaults()
+
+	get := func(key string) (string, bool) {
+		if v, ok := os.LookupEnv(envPrefix + key); ok {
+			return v, true
+		}
+		if cf != nil {
+			if v, ok := cf.kv[key]; ok {
+				return v, true
+			}
+		}
+		return "", false
+	}
+	str := func(key string, dst *string) {
+		if v, ok := get(key); ok {
+			*dst = v
+		}
+	}
+	num := func(key string, dst *int) error {
+		v, ok := get(key)
+		if !ok {
+			return nil
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("配置 %s=%q 不是合法整数: %w", key, v, err)
+		}
+		*dst = n
+		return nil
+	}
+	flt := func(key string, dst *float64) error {
+		v, ok := get(key)
+		if !ok {
+			return nil
+		}
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return fmt.Errorf("配置 %s=%q 不是合法数字: %w", key, v, err)
+		}
+		*dst = f
+		return nil
+	}
+	boolean := func(key string, dst *bool) {
+		v, ok := get(key)
+		if !ok {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true", "yes", "on":
+			*dst = true
+		default:
+			*dst = false
+		}
+	}
+
+	str("DEFAULT_PORT", &c.DefaultPort)
+	str("DEFAULT_PARITY", &c.DefaultParity)
+	str("FLOW_CONTROL", &c.FlowControl)
+	str("MODE", &c.Mode)
+	str("AT_PRESET_FILE", &c.ATPresetFile)
+	str("PORTS_FILE", &c.PortsFile)
+	str("LOG_LEVEL", &c.LogLevel)
+	str("LOG_DIR", &c.LogDir)
+	str("MCP_BIND", &c.MCPBind)
+	str("TOKEN_FILE", &c.TokenFile)
+	boolean("RS485_RTS_ACTIVE_HIGH", &c.RS485RTSActiveHi)
+
+	for _, item := range []struct {
+		key string
+		dst *int
+	}{
+		{"DEFAULT_BAUDRATE", &c.DefaultBaud},
+		{"DEFAULT_BYTESIZE", &c.DefaultBytesz},
+		{"DEFAULT_WAIT_MS", &c.DefaultWaitMS},
+		{"MAX_WAIT_MS", &c.MaxWaitMS},
+		{"BUFFER_BYTES", &c.BufferBytes},
+		{"MAX_SESSIONS", &c.MaxSessions},
+		{"SESSION_TTL_S", &c.SessionTTLS},
+		{"REAPER_INTERVAL_S", &c.ReaperInterval},
+		{"HISTORY_SIZE", &c.HistorySize},
+		{"RS485_DELAY_BEFORE_MS", &c.RS485DelayBefore},
+		{"RS485_DELAY_AFTER_MS", &c.RS485DelayAfter},
+		{"AT_DEFAULT_TIMEOUT_MS", &c.ATDefaultTimeoutMS},
+		{"AT_DEFAULT_RETRIES", &c.ATDefaultRetries},
+		{"AT_RETRY_INTERVAL_MS", &c.ATRetryIntervalMS},
+		{"MAX_LOG_FRAME_BYTES", &c.MaxLogFrame},
+		{"MCP_PORT", &c.MCPPort},
+	} {
+		if err := num(item.key, item.dst); err != nil {
+			return nil, err
+		}
+	}
+	for _, item := range []struct {
+		key string
+		dst *float64
+	}{
+		{"DEFAULT_STOPBITS", &c.DefaultStop},
+		{"READ_TIMEOUT_S", &c.ReadTimeoutS},
+		{"MAX_READ_S", &c.MaxReadS},
+	} {
+		if err := flt(item.key, item.dst); err != nil {
+			return nil, err
+		}
+	}
+
+	// 预设：配置内 [at.preset.*] 段，再叠加独立预设文件（后者覆盖同名）。
+	if cf != nil {
+		mergePresets(c.Presets, cf.sections)
+	}
+	if c.ATPresetFile != "" {
+		extra, err := parseConfFile(ExpandHome(c.ATPresetFile))
+		if err != nil {
+			return nil, err
+		}
+		if extra != nil {
+			mergePresets(c.Presets, extra.sections)
+		}
+	}
+	c.DefaultParity = strings.ToUpper(strings.TrimSpace(c.DefaultParity))
+	c.FlowControl = strings.ToLower(strings.TrimSpace(c.FlowControl))
+	c.Mode = strings.ToLower(strings.TrimSpace(c.Mode))
+	if c.Mode == "" {
+		c.Mode = defMode
+	}
+	return c, nil
+}
+
+func mergePresets(dst map[string]contracts.Preset, sections map[string]map[string]string) {
+	const prefix = "at.preset."
+	for sec, kv := range sections {
+		if !strings.HasPrefix(sec, prefix) {
+			continue
+		}
+		name := strings.TrimPrefix(sec, prefix)
+		if name == "" {
+			continue
+		}
+		p := contracts.Preset{}
+		for k, v := range kv {
+			switch strings.ToLower(k) {
+			case "cmd":
+				p.Cmd = v
+			case "expect":
+				p.Expect = v
+			case "error_re":
+				p.ErrorRe = v
+			case "timeout_ms":
+				p.TimeoutMS, _ = strconv.Atoi(strings.TrimSpace(v))
+			case "retries":
+				p.Retries, _ = strconv.Atoi(strings.TrimSpace(v))
+			case "retry_interval_ms":
+				p.RetryIntervalMS, _ = strconv.Atoi(strings.TrimSpace(v))
+			case "mode":
+				p.Mode = v
+			case "line_ending":
+				p.LineEnding = v
+			}
+		}
+		if p.Cmd != "" {
+			dst[name] = p
+		}
+	}
+}
+
+func loadFile(path string) (*confFile, error) {
+	var candidates []string
+	if path != "" {
+		// 显式指定路径不存在时给出明确日志，避免静默回退到默认配置造成困惑。
+		if _, err := os.Stat(path); err != nil && os.IsNotExist(err) {
+			logx.Warn("config_file_missing", "path", path, "note", "使用内置默认配置")
+		}
+		candidates = []string{path}
+	} else {
+		candidates = []string{
+			filepath.Join("config", "uart-mcp.conf"),
+			filepath.Join(".", "uart-mcp.conf"),
+		}
+		if home, err := os.UserHomeDir(); err == nil {
+			candidates = append(candidates, filepath.Join(home, ".config", "uart-mcp", "uart-mcp.conf"))
+		}
+	}
+	for _, c := range candidates {
+		cf, err := parseConfFile(c)
+		if err != nil {
+			return nil, err
+		}
+		if cf != nil {
+			return cf, nil
+		}
+	}
+	return &confFile{kv: map[string]string{}, sections: map[string]map[string]string{}}, nil
+}
+
+// parseConfFile 解析单个配置文件；文件不存在返回 (nil, nil)。
+func parseConfFile(path string) (*confFile, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("打开配置文件 %s: %w", path, err)
+	}
+	defer f.Close()
+
+	cf := &confFile{kv: map[string]string{}, sections: map[string]map[string]string{}}
+	section := ""
+	sc := bufio.NewScanner(f)
+	line := 0
+	for sc.Scan() {
+		line++
+		raw := strings.TrimSpace(sc.Text())
+		if raw == "" || strings.HasPrefix(raw, "#") {
+			continue
+		}
+		if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+			section = strings.TrimSpace(raw[1 : len(raw)-1])
+			if cf.sections[section] == nil {
+				cf.sections[section] = map[string]string{}
+			}
+			continue
+		}
+		raw = strings.TrimPrefix(raw, "export ")
+		k, v, ok := strings.Cut(raw, "=")
+		if !ok {
+			return nil, fmt.Errorf("配置文件 %s 第 %d 行格式错误: %q", path, line, raw)
+		}
+		key := strings.TrimSpace(k)
+		val := strings.Trim(strings.TrimSpace(v), "\"'")
+		val = os.ExpandEnv(val)
+		if section == "" {
+			cf.kv[key] = val
+		} else {
+			cf.sections[section][key] = val
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("读取配置文件 %s: %w", path, err)
+	}
+	return cf, nil
+}
+
+// ExpandHome 把 ~ 展开为用户主目录。
+func ExpandHome(p string) string {
+	if p != "~" && !strings.HasPrefix(p, "~/") {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	return filepath.Join(home, p[2:])
+}
+
+// Redact 返回可安全写日志的配置快照：绝不含 token / 凭据。
+func (c *Config) Redact() map[string]any {
+	return map[string]any{
+		"default_port": c.DefaultPort, "default_baud": c.DefaultBaud,
+		"default_bytesize": c.DefaultBytesz, "default_parity": c.DefaultParity,
+		"default_stopbits": c.DefaultStop, "flow_control": c.FlowControl,
+		"read_timeout_s": c.ReadTimeoutS, "default_wait_ms": c.DefaultWaitMS,
+		"max_read_s": c.MaxReadS, "max_wait_ms": c.MaxWaitMS,
+		"buffer_bytes": c.BufferBytes, "max_sessions": c.MaxSessions,
+		"session_ttl_s": c.SessionTTLS, "reaper_interval_s": c.ReaperInterval,
+		"mode": c.Mode, "rs485_rts_active_high": c.RS485RTSActiveHi,
+		"rs485_delay_before_ms": c.RS485DelayBefore, "rs485_delay_after_ms": c.RS485DelayAfter,
+		"at_default_timeout_ms": c.ATDefaultTimeoutMS, "at_default_retries": c.ATDefaultRetries,
+		"log_level": c.LogLevel, "log_dir": c.LogDir,
+		"mcp_bind": c.MCPBind, "mcp_port": c.MCPPort,
+		"preset_count": len(c.Presets),
+	}
+}
