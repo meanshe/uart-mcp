@@ -251,6 +251,9 @@ func SendHandler(_ context.Context, rt *Runtime, in contracts.SendInput) (contra
 			mcperrors.New(mcperrors.CodeInvalidArg, "发送数据编码失败",
 				"text / hex 二选一；hex 必须为偶数个十六进制字符（可含空格与 0x 前缀）").WithDetail(err.Error()))
 	}
+	// 游标必须在写之前取：响应可能与写返回同步到达，写后再取会漏掉第一行。
+	// 与 AT 引擎的事务游标口径一致，since_seq = tx_seq+1 覆盖发送之后的全部行。
+	txSeq := sess.Log.LastSeq()
 	// 纯写：不等响应、不取走任何数据。响应统一由 uart_log 按 seq 增量读取。
 	n, err := sess.Write(wire)
 	if err != nil {
@@ -259,7 +262,7 @@ func SendHandler(_ context.Context, rt *Runtime, in contracts.SendInput) (contra
 	out.Session = sess.ID
 	out.SentBytes, out.SentHex = n, uart.HexString(wire[:n])
 	out.PayloadBytes, out.PayloadHex = len(payload), uart.HexString(payload)
-	out.LineEnding, out.TxSeq = in.LineEnding, sess.Log.LastSeq()
+	out.LineEnding, out.TxSeq = in.LineEnding, txSeq
 	logx.Debug("uart_tx", "session", sess.ID, "port", sess.Port, "bytes", n)
 	return out, nil
 }
@@ -387,11 +390,13 @@ func LogHandler(_ context.Context, rt *Runtime, in contracts.LogInput) (contract
 	deadline := time.Now().Add(time.Duration(follow * float64(time.Second)))
 	var res uart.QueryResult
 	for {
-		// 长轮询前吐出残留半行，保证「等提示符」不依赖固定 sleep。
+		// 只吐「静止」的残留半行：数据仍在分片到达时不能切行，
+		// 否则 32B 分片会被拆成多行，跨片 pattern 必然漏命中。
+		// 等无换行提示符靠静止判据，不依赖固定 sleep。
 		if sess.Cap != nil {
-			sess.Cap.Enqueue(nil, sess.Log.Flush())
+			sess.Cap.Enqueue(nil, sess.Log.FlushIdle())
 		} else {
-			_ = sess.Log.Flush()
+			_ = sess.Log.FlushIdle()
 		}
 		res = sess.Log.Query(spec)
 		if len(res.Lines) > 0 || follow <= 0 || time.Now().After(deadline) {

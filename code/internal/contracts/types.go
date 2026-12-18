@@ -279,7 +279,7 @@ type SendOutput struct {
 	PayloadBytes int    `json:"payload_bytes" jsonschema:"调用方原始负载长度"`
 	PayloadHex   string `json:"payload_hex" jsonschema:"调用方原始负载的十六进制"`
 	LineEnding   string `json:"line_ending" jsonschema:"本次使用的行尾说明"`
-	TxSeq        int64  `json:"tx_seq" jsonschema:"本次发送在日志中的序号；用 uart_log 的 since_seq 读其后的输出"`
+	TxSeq        int64  `json:"tx_seq" jsonschema:"写之前的日志末序号；用 uart_log 的 since_seq=tx_seq+1 读发送之后的全部行"`
 	Code         string `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
 	Message      string `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
 	Hint         string `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`

@@ -25,6 +25,11 @@ func newClient(t *testing.T) (*sdk.ClientSession, func()) {
 }
 
 func newClientWithConfig(t *testing.T, confPath string) (*sdk.ClientSession, func()) {
+	cs, _, cleanup := newClientWithRuntime(t, confPath)
+	return cs, cleanup
+}
+
+func newClientWithRuntime(t *testing.T, confPath string) (*sdk.ClientSession, *tools.Runtime, func()) {
 	t.Helper()
 	cfg, err := config.Load(confPath)
 	if err != nil {
@@ -47,7 +52,7 @@ func newClientWithConfig(t *testing.T, confPath string) (*sdk.ClientSession, fun
 		_ = ss.Close()
 		t.Fatalf("连接客户端失败: %v", err)
 	}
-	return cs, func() {
+	return cs, rt, func() {
 		_ = cs.Close()
 		_ = ss.Close()
 		rt.Store.Shutdown()

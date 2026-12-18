@@ -253,6 +253,25 @@ func NewStore(cfg StoreConfig) *Store {
 	return &Store{sess: map[string]*Session{}, cfg: cfg}
 }
 
+// Inject 登记一个已构造好的会话，供自检 / 测试注入脚本化 Backend 而不碰真实串口。
+// 与 NewSession 一样是显式测试注入点；生产路径一律走 Open。
+func (st *Store) Inject(s *Session) error {
+	if s == nil || s.ID == "" {
+		return mcperrors.New(mcperrors.CodeInvalidArg, "注入会话缺少 id", "构造会话时给出会话 id（别名或物理端口名）")
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, exists := st.sess[s.ID]; exists {
+		return mcperrors.New(mcperrors.CodePortBusy,
+			fmt.Sprintf("会话名已被占用：%s", s.ID), "先 uart_close 关掉该会话")
+	}
+	if len(st.sess) >= st.cfg.MaxSessions {
+		return mcperrors.New(mcperrors.CodeSessionLimit, "会话数已达上限", "调大 UART_MCP_MAX_SESSIONS")
+	}
+	st.sess[s.ID] = s
+	return nil
+}
+
 // Open 打开一个串口并登记会话。id 由上层给出（别名或物理端口名），即后续工具的 session。
 func (st *Store) Open(id, port, target, source string, s Settings, rs RS485Config) (*Session, error) {
 	if err := s.Normalize(); err != nil {

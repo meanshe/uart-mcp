@@ -147,10 +147,26 @@ func (l *Log) appendLocked(lines []Line) {
 	}
 }
 
-// Flush 强制吐出残留半行，返回新增行（供落盘）。
+// Flush 强制吐出残留半行，返回新增行（供落盘）。仅在会话关闭等确定性收尾时使用。
 func (l *Log) Flush() []Line {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	out := l.flushLocked()
+	l.appendLocked(out)
+	return out
+}
+
+// FlushIdle 只在半行静止超过 flushIdleS 时吐出，返回新增行（供落盘）。
+// 供查询侧长轮询使用：数据仍在分片到达时不切行，避免跨片关键词被拆散。
+func (l *Log) FlushIdle() []Line {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lastAppend <= 0 || nowS()-l.lastAppend < flushIdleS {
+		return nil
+	}
+	if len(l.pendingRX) == 0 && len(l.pendingTX) == 0 {
+		return nil
+	}
 	out := l.flushLocked()
 	l.appendLocked(out)
 	return out
@@ -187,6 +203,11 @@ func (l *Log) Query(q QuerySpec) QueryResult {
 			if ln.Dir == DirTX {
 				echo[ln.Text] = true
 			}
+		}
+		// TX 命令行常常没有 \n，仍停在半行里；不把它算进回显集合，
+		// 发送后立刻到达的命令行回显就会漏过排除。
+		if len(l.pendingTX) > 0 {
+			echo[trimLineEnd(string(l.pendingTX))] = true
 		}
 	}
 	candidates := make([]Line, 0, len(l.lines))
