@@ -236,11 +236,10 @@ line_ending = crlf
 UART 物理层全双工；v1.0 的「消费型读 + 发送内等待」把 TX/RX 耦合在共享缓冲上，导致发送必须等、读完数据即消失、人与 agent 不能同时看。v2.0 三条解耦规则：
 
 1. **采集旁路**：每会话一个后台读 goroutine，读到的字节无条件进 `internal/uart/log.go` 的追加日志；写出的字节同样入日志（`dir=tx`）。有界队列 + 单写 goroutine 把 `raw`（纯原始字节流，供 `tail -F`）与 `jsonl`（每行 `seq/t/dir/len/text`）落盘。落盘失败降级为内存日志并告警 + 计 `capture_dropped`，**绝不阻塞串口读、不影响会话**（§9.5 不静默假装成功）。
-2. **发送纯写**：`uart_send` 只调 `Session.Write`，不加 `OpLock`、不等响应、不取走任何数据；返回 `tx_seq`（发送完成时的日志游标）。
+2. **发送纯写**：`uart_send` 只调 `Session.Write`，不加 `OpLock`、不等响应、不取走任何数据；返回 `tx_seq`（写之前取到的日志末序号）。
 3. **查询只读**：`uart_log` 是唯一「看输出」入口，唯一游标是单调 `seq`；`since_seq` 可反复使用，不消费数据。`follow_s` 是服务端长轮询（等新行），stdio 传输下 MCP 无主动推送通道。
 
-行化：`
-` 切行、剥行尾 ``，未终止半行按方向分别保留，静止 0.2s 或超 64KB 强制成行；跨 32B 分片的关键词在合并后的行上匹配。`no_echo` 用已登记 TX 行文本精确排除终端命令行回显，替代 v1.0 的哨兵拆分。
+行化：按 `\r\n` 切行、剥行尾 `\r`，未终止半行按方向分别保留，静止 0.2s 或超 64KB 强制成行；查询侧只吐「静止」半行（`FlushIdle`），数据仍在分片到达时不切行。跨 32B 分片的关键词在合并后的行上匹配。`no_echo` 用已登记 TX 行与未成行 TX 半行的文本精确排除终端命令行回显，替代 v1.0 的哨兵拆分。
 
 标准交互链：`uart_ports`(看 `aliases[]` 选路) → `uart_open {port: "console"}` → `uart_send {session: "console"}`(返回 `tx_seq`) → `uart_log {session: "console", since_seq: tx_seq+1, pattern, follow_s}` → `uart_close {session: "console"}`；人侧 `tail -F <capture_raw>` 并行读同一份数据。多串口时对每个别名各跑一条链，互不阻塞。
 
@@ -326,7 +325,7 @@ UART 物理层全双工；v1.0 的「消费型读 + 发送内等待」把 TX/RX 
 返回：`session`、`sent_bytes`、`sent_hex`、`payload_bytes`、`payload_hex`、`line_ending`、`tx_seq`。
 
 > **边界**：`text`/`hex` 都为空 → `INVALID_ARG`；hex 奇数长度或非法字符 → `INVALID_ARG` 并带 hint。
-> `tx_seq` 是发送完成时的最后一行序号；用 `uart_log {since_seq: tx_seq+1}` 读其后的输出。发送本身不返回响应内容。
+> `tx_seq` 是**写之前**的最后一行序号（游标在发送前取，避免漏掉与写返回同步到达的响应行）；用 `uart_log {since_seq: tx_seq+1}` 读发送之后的全部行。发送本身不返回响应内容。
 
 ### 6.7 `uart_control` — 控制 DTR / RTS（核心）
 
@@ -343,6 +342,8 @@ UART 物理层全双工；v1.0 的「消费型读 + 发送内等待」把 TX/RX 
 ### 6.8 `uart_log` — 查询追加日志（核心，唯一查询入口）
 
 描述：只读、不消费。RE2 正则过滤、`since_seq` 增量读、tail/context/反选、`no_echo` 排除命令回显、`follow_s` 长轮询等新行。
+
+> **边界**：`follow_s` 每轮只吐出静止超过 0.2s 的半行，连续到达的分片不会被切成多行，从而保证 `pattern` 能命中跨片关键词；会话关闭时才强制吐净全部半行。
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
@@ -651,6 +652,7 @@ UTF-8 无 BOM、纯 LF、首行精确 `#!/usr/bin/env bash`、第二行注释说
 - [ ] `uart_log` schema 含 `since_seq` / `pattern` / `follow_s` / `no_echo` / `context` / `tail` / `dir`
 - [ ] 跨 32B 分片关键词合并成行后可命中；只读查询不消费日志；`no_echo` 排除命令行回显
 - [ ] `tail -F <capture_raw>` 与 `uart_log` 同时读同一会话互不干扰
+- [ ] `TestSelfCheck_RXLogLinesAfterSend`：`uart_send` 后按 `tx_seq+1` 抓到跨 12B 分片的完整 RX 行、`no_echo` 排除命令行回显、`follow_s` 等到无换行提示符、重复查询行数不减
 
 ### W3.2 多串口别名（v3.0）
 
