@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	mu    sync.Mutex
-	level           = "info"
-	out   io.Writer = os.Stderr
+	mu      sync.Mutex
+	level             = "info"
+	out     io.Writer = os.Stderr
+	outFile *os.File  // 由 SetFile 打开的日志文件，替换输出时必须关闭
 )
 
 var levels = map[string]int{"debug": 0, "info": 1, "warn": 2, "error": 3}
@@ -43,12 +44,19 @@ func Level() string {
 	return level
 }
 
-// SetOutput 替换输出目标，仅供测试使用。
-func SetOutput(w io.Writer) {
+// swapOutput 在持锁状态下替换输出目标，并关闭上一个由 SetFile 打开的文件。
+// Windows 上未关闭的句柄会让日志文件无法删除或轮转，故替换即关闭。
+func swapOutput(w io.Writer, f *os.File) {
 	mu.Lock()
 	defer mu.Unlock()
-	out = w
+	if outFile != nil && outFile != f {
+		_ = outFile.Close()
+	}
+	out, outFile = w, f
 }
+
+// SetOutput 替换输出目标，仅供测试使用。
+func SetOutput(w io.Writer) { swapOutput(w, nil) }
 
 // SetFile 把日志追加写入指定文件（--log-file）。失败时返回错误，由调用方决定降级。
 func SetFile(path string) error {
@@ -56,9 +64,7 @@ func SetFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("打开日志文件 %s: %w", path, err)
 	}
-	mu.Lock()
-	out = f
-	mu.Unlock()
+	swapOutput(f, f)
 	return nil
 }
 
