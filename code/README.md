@@ -11,8 +11,8 @@ ARM 板端串口调试的 MCP 服务。Go 实现，`CGO_ENABLED=0` 单文件静�
 
 | 能力 | 说明 |
 |---|---|
-| 设备枚举 | `uart_ports`，含 VID/PID、描述、占用状态 |
-| 打开/关闭 | `uart_open` 返回 `session`，`uart_close` 显式释放 |
+| 设备枚举 | `uart_ports`，含 VID/PID、描述、占用状态，以及配置别名目录 `aliases[]` |
+| 打开/关闭 | `uart_open` 用别名打开，返回同名 `session`；`uart_close` 显式释放；多路串口可并行 |
 | 参数配置 | 端口、波特率、数据位、停止位、校验、流控；打开时指定或运行中修改 |
 | 原始收发 | `uart_send` 纯写（text / hex）+ `uart_log` 按 seq 增量读 |
 | 实时采集 | `uart_open` 自动落盘 `*.raw`（`tail -F`）与 `*.jsonl`（grep）；双工，发送与查询互不阻塞 |
@@ -58,25 +58,34 @@ make build            # 或 ./build.sh（会跑门禁并出 6 份 + 投放）
 
 | 工具 | 用途 | 关键参数 |
 |---|---|---|
-| `uart_ports` | 枚举串口设备 | `include_busy` |
-| `uart_open` | 打开串口建会话 | `port`（必填）、波特率/数据位/校验/停止位/流控/`mode`/`timeout_s` |
+| `uart_ports` | 枚举串口设备与别名目录 | `include_busy`；返回 `aliases[]`（`description` / `present` / `active`） |
+| `uart_open` | 打开串口建会话 | `port`（必填，推荐用别名）、可选参数覆盖别名段声明；`session` = 别名 |
 | `uart_close` | 关闭会话 | `session`、`all` |
 | `uart_sessions` | 列出会话 | `include_closed`、`limit` |
 | `uart_config` | 查询/修改参数（含 RS485） | `session`（必填）+ 各参数（0/空表示不改） |
 | `uart_send` | 发送数据（纯写不等待） | `session`、`text`/`hex`、`line_ending`；返回 `tx_seq` |
 | `uart_control` | DTR/RTS 控制 | `session`、`line`、`action`、`value`、`duration_ms` |
 | `uart_log` | 查询追加日志（唯一读入口） | `session`、`since_seq`、`pattern`、`follow_s`、`tail`、`context`、`no_echo`、`dir` |
-| `uart_devices` | 端口别名登记（可选） | `action=list/write`、`entries` |
+| `uart_devices` | 列出配置别名目录（可选） | `action=list`；别名只在配置文件声明 |
 | `uart_at_run` | 执行 AT 指令（可选） | `session`、`preset`/`cmd`、`expect`、`error_re`、`captures`、`timeout_ms`、`retries` |
 
-**双工用法**：`uart_send` 返回 `tx_seq` → `uart_log {since_seq: tx_seq+1, pattern, follow_s}` 读输出；人侧 `tail -F <capture_raw>` 并行观察，互不干扰。
+**双工用法**：`uart_ports` 看 `aliases[].description` 选路 → `uart_open {port:"console"}` → `uart_send {session:"console"}` 返回 `tx_seq` → `uart_log {session:"console", since_seq: tx_seq+1, pattern, follow_s}` 读输出；人侧 `tail -F <capture_raw>` 并行观察，互不干扰。多个别名各跑一条链即多串口并行。
 
 **每个工具的完整入参类型、默认值、枚举、返回字段与边界行为见 [`../docs/spec.md` §6](../docs/spec.md)。**
 
 ## 5. 配置
 
-`config/uart-mcp.conf`，`KEY=VALUE` 格式，`#` 行注释，支持 `${VAR}` 展开与 `[at.preset.*]` 段。
-优先级：**环境变量 > 配置文件 > 内置默认值**。全部字段与默认值见 spec §4，样例见
+`config/uart-mcp.conf` 只声明要用的串口，一个 `[port.<别名>]` 段就是一路：
+
+```ini
+[port.console]
+port = COM13
+baudrate = 1500000
+description = FriendlyWrt 板卡调试串口 CH340，登录 console
+```
+
+别名即会话 id，agent 按 `description` 选路；多个别名可同时打开。支持 `#` 行注释、`${VAR}` 展开与 `[at.preset.*]` 段。
+优先级：**环境变量 > 配置文件 > 内置默认值**；全局高级项不写进文件，用同名环境变量覆盖（见 spec §4.3）。样例见
 [`config/uart-mcp.conf.example`](config/uart-mcp.conf.example)。
 
 > ⚠️ 解析器不剥行内注释，**值后面不要写 `# xxx`**。

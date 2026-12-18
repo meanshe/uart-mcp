@@ -1,7 +1,8 @@
-# uart-mcp 工具使用指南（双工模型 v2.0）
+# uart-mcp 工具使用指南（多串口别名 + 双工模型 v3.0）
 
 > **定位**：讲 `uart_*` 工具怎么用。主线案例是「只有串口、目标机还没有 SSH 时，开通 SSH 访问」，其交互配方适用于任意串口 shell 运维任务。
-> **契约来源**：[`../spec.md`](../spec.md) §5 / §6（10 个工具的入参 / 返回 / 错误码）是唯一事实来源，本文不重复契约全文。
+> **契约来源**：[`../spec.md`](../spec.md) §4 / §5 / §6（配置别名、10 个工具的入参 / 返回 / 错误码）是唯一事实来源，本文不重复契约全文。
+> **选路规则**：`uart_ports` 的 `aliases[].description` 是判断与哪路串口通信的依据；别名就是 `session`，全程不再有 `s1` 之类不透明 id。
 > **真机基线**：COM13（USB-SERIAL CH340）/ `1500000 8 N 1 none rs232` / FriendlyWrt（OpenWrt 25.12.4, aarch64）。文中参数与结论均在该板实测通过。
 > **本文不自动执行任何操作**，也不含任何凭据。
 
@@ -22,21 +23,47 @@
 | 要点 | 原因 |
 |---|---|
 | `command` 用实体二进制，不用 `tools/mcp/bin/win-amd64/` 软链 | 避免 Windows 宿主对 symlink 的解析差异；Linux 宿主换 `bin/linux-amd64/uart_mcp` 并去掉 `.exe` |
-| `--config` 用绝对路径 | MCP 子进程工作目录不固定；相对路径落空会**静默回退内置默认值**（配置段预设从 3 个变 0 个） |
+| `--config` 用绝对路径 | MCP 子进程工作目录不固定；相对路径落空会**静默回退内置默认值**（别名目录变空，agent 无法选路） |
 | 日志级别放 `env` / `--log-level` | 服务端运行日志只走 stderr，stdout 全部留给 JSON-RPC |
 
 新配置**不会自动激活**：在连接器管理页右上角的自定义连接器入口点「信任」启用，必要时重开会话。启用后工具清单出现 `mcp__uart-mcp__*`，此后所有串口动作由 WorkBuddy 直接 `tools/call` 发起，**不要写脚本驱动 stdio，也不要借 `ssh-mcp` 等别的通道**。
 
-### 1.1 采集落盘（自动，无需额外工具）
+### 1.1 配置文件：声明串口与别名
+
+配置文件只做一件事——声明要用的串口，其余全部走内置默认（高级项按需用环境变量覆盖）：
+
+```ini
+[port.console]
+port = COM13
+baudrate = 1500000
+description = FriendlyWrt 板卡调试串口 CH340，登录 console
+
+[port.mcu]
+port = COM99
+baudrate = 115200
+description = 示例串口，改成实际端口后启用
+```
+
+| 规则 | 说明 |
+|---|---|
+| 一个 `[port.<别名>]` 段 = 一路串口 | 段内 `port` 必填；`baudrate` / `bytesize` / `parity` / `stopbits` / `flow_control` / `mode` / `timeout_s` 可选，未写用内置默认 |
+| `description` 给 agent 看 | 写清板卡型号、用途、是否登录 console；agent 靠它判断该跟哪路通信，而非猜 `COM` 编号 |
+| 别名即会话 id | `uart_open {port:"console"}` 返回 `session="console"`；此后 `uart_send` / `uart_log` / `uart_config` / `uart_close` 全用这个别名 |
+| 多串口并行 | 多个别名可同时打开，各自有独立的追加日志、seq 游标、采集文件，互不干扰 |
+| 别名只在配置里声明 | `uart_devices` 只读列目录，不提供运行时写入；改配置后需重启 MCP 服务 |
+
+`uart_ports` 返回的 `aliases[]` 带 `present`（端口当前是否接入）、`active`（是否已建会话）、`session`（等于别名）；`uart_devices` 返回同一份目录加 `config_file`。`present=false` 的别名不要选。
+
+### 1.2 采集落盘（自动，无需额外工具）
 
 `uart_open` 即开始实时采集，返回 `capture_raw` / `capture_jsonl`：
 
 | 文件 | 内容 | 用途 |
 |---|---|---|
-| `~/.uart-mcp/capture/s1-COM13.raw` | 纯原始字节流 | `tail -F` 实时看 console，所见即终端 |
-| `~/.uart-mcp/capture/s1-COM13.jsonl` | 每行 `seq/t/dir/len/text` | `grep -nE` / `jq`，与 `uart_log` 同一份数据 |
+| `~/.uart-mcp/capture/console-COM13.raw` | 纯原始字节流 | `tail -F` 实时看 console，所见即终端 |
+| `~/.uart-mcp/capture/console-COM13.jsonl` | 每行 `seq/t/dir/len/text` | `grep -nE` / `jq`，与 `uart_log` 同一份数据 |
 
-目录由 `UART_MCP_CAPTURE_DIR` 配置（默认家目录，**必须避开安装态**），权限 0700/0600；`CAPTURE_MAX_BYTES` 触发轮转后用 `tail -F`（跟文件名）而非 `tail -f`。长期观察请设 `UART_MCP_SESSION_TTL_S=0`，否则空闲回收会关掉会话、停止采集。
+文件名的前缀是会话 id（别名），多路串口天然分开。目录由 `UART_MCP_CAPTURE_DIR` 配置（默认家目录，**必须避开安装态**），权限 0700/0600；`CAPTURE_MAX_BYTES` 触发轮转后用 `tail -F`（跟文件名）而非 `tail -f`。长期观察请设 `UART_MCP_SESSION_TTL_S=0`，否则空闲回收会关掉会话、停止采集。
 
 ---
 
@@ -44,15 +71,15 @@
 
 | 工具 | 作用 | 用在什么时候 |
 |---|---|---|
-| `uart_ports` | 枚举端口、VID/PID、`busy` | 每次任务第一步 |
-| `uart_open` | 建立 `session` 并自动开始采集 | 建会话；回读 `settings` 与 `capture_raw` |
+| `uart_ports` | 枚举端口、VID/PID、`busy`，并给出 `aliases[]` 目录 | 每次任务第一步：先按 `description` 选别名 |
+| `uart_open` | `port` 传别名，建立同名 `session` 并自动开始采集 | 建会话；回读 `settings` 与 `capture_raw` |
 | `uart_send` | **纯写** text / hex，返回 `tx_seq` | 发命令、唤醒、送凭据；不等响应 |
 | `uart_log` | 查追加日志（唯一读入口） | 所有「看输出」场景；正则 / seq 增量 / 长轮询 |
 | `uart_sessions` | 列出会话、统计与 `capture_*` 状态 | 确认采集正常、排查残留会话 |
 | `uart_close` | 关闭会话（支持 `all`） | 任务收尾；**日志文件保留** |
 | `uart_config` | 查/改串口与 RS485 参数 | 空参纯查询；带参改参会重下发 DCB，慎用在 console |
 | `uart_control` | DTR / RTS set / reset / pulse / get | console 场景只用 `action=get` |
-| `uart_devices`（可选） | 端口别名登记 | 固定设备名时简化 `port` |
+| `uart_devices`（可选） | 列出配置别名目录与活动会话 | 想确认有哪些路串口、哪路在位时 |
 | `uart_at_run`（可选） | AT 指令同步匹配与重试 | **AT 模组专用，不是 shell**；超时/重试耗尽是正常结果 |
 
 `uart_read` / `uart_at_presets` / `uart_rs485_config` 已删除或合并；不要因为旧配方里出现过就去调用。
@@ -61,37 +88,35 @@
 
 ## 3. 双工配方：发命令与读日志互不阻塞
 
-**模型**：`uart_send` 只写不读，返回 `tx_seq`；`uart_log` 只读不消费，用 `since_seq` 反复增量读。人侧 `tail -F` 与 agent 侧 `uart_log` 读同一份落盘数据，互不干扰。
+**模型**：`uart_send` 只写不读，返回 `tx_seq`；`uart_log` 只读不消费，用 `since_seq` 反复增量读。人侧 `tail -F` 与 agent 侧 `uart_log` 读同一份落盘数据，互不干扰。多路串口按别名各跑一条链：`uart_send {session:"console"}` 与 `uart_send {session:"mcu"}` 互不阻塞。
 
 ### 3.1 建会话与登录
 
-1. `uart_ports({"include_busy": false})` — 确认端口存在且 `busy=false`。
-2. `uart_open` — 参数显式给全，别依赖默认 115200：
+1. `uart_ports({"include_busy": false})` — 读 `aliases[]`：按 `description` 选路，确认 `present=true` 且 `busy=false`。
+2. `uart_open {port:"console"}` — 参数已在 `[port.console]` 段声明，无需每次重复传 8N1 与 1500000：
 
 ```json
-{
-  "port": "COM13", "baudrate": 1500000, "bytesize": 8,
-  "parity": "N", "stopbits": 1, "flow_control": "none",
-  "mode": "rs232", "timeout_s": 1
-}
+{"port": "console"}
 ```
 
-3. `uart_send({"session":"$SID","hex":"0d"})` — **唤醒 getty**（getty 不会主动重发 `login:`）。
-4. `uart_log({"session":"$SID","since_seq":1,"pattern":"login:|Password:|# ","follow_s":3})` — 等到提示符；按初态分支：见 `login:` → 发账户；见 `Password:` → 发 `{{SERIAL_PASSWORD}}`；见 `# ` / `root@` → 已在 shell。账户与口令用 `{"text":"...","line_ending":"cr"}`，实测 `root\r`（`726f6f740d`）才被 getty 接受。
+返回 `session="console"`、`alias="console"`、`port="COM13"`、`settings.baudrate=1500000`。若要临时覆盖，显式入参优先于段内声明。
+
+3. `uart_send({"session":"console","hex":"0d"})` — **唤醒 getty**（getty 不会主动重发 `login:`）。
+4. `uart_log({"session":"console","since_seq":1,"pattern":"login:|Password:|# ","follow_s":3})` — 等到提示符；按初态分支：见 `login:` → 发账户；见 `Password:` → 发 `{{SERIAL_PASSWORD}}`；见 `# ` / `root@` → 已在 shell。账户与口令用 `{"text":"...","line_ending":"cr"}`，实测 `root\r`（`726f6f740d`）才被 getty 接受。
 
 > 认证失败只试一次，不枚举账户口令（PAM 锁定风险）。口令只在本轮对话取用，不写入报告、日志、结果文件；`sent_hex` 与落盘日志同样按敏感值处理。
 
 ### 3.2 一条命令 = 发送 → 等完成 → 取全量
 
 ```json
-{"session":"$SID","text":"<CMD>; echo \"__EN\"\"D__RC=$?\"","line_ending":"cr"}
+{"session":"console","text":"<CMD>; echo \"__EN\"\"D__RC=$?\"","line_ending":"cr"}
 ```
 
 `uart_send` 返回 `tx_seq=N`。随后两步：
 
 ```json
-{"session":"$SID","since_seq":N+1,"pattern":"__END__RC=\\d+","follow_s":3,"no_echo":true}
-{"session":"$SID","since_seq":N+1,"limit":200,"no_echo":true}
+{"session":"console","since_seq":N+1,"pattern":"__END__RC=\\d+","follow_s":3,"no_echo":true}
+{"session":"console","since_seq":N+1,"limit":200,"no_echo":true}
 ```
 
 第一步 `follow_s` 长轮询**等到哨兵行出现或超时**（`timed_out=true` 不是错误）；第二步取这之后的全部新行，按序拼接 `lines[].text`，剥 ANSI 后正则取 RC 与正文。RC≠0 视为「命令模板与该固件不兼容」，停下来按板卡实际能力调整。
@@ -114,7 +139,7 @@
 
 ### 3.4 收尾
 
-`exit` 登出 → `uart_close({"session":"$SID"})` → 核对返回里的收发统计。会话关闭只排空采集队列并 flush 残留半行，**日志文件保留**供事后 grep。
+`exit` 登出 → `uart_close({"session":"console"})` → 核对返回里的收发统计。会话关闭只排空采集队列并 flush 残留半行，**日志文件保留**供事后 grep。
 
 ---
 
@@ -185,6 +210,7 @@ nft list chain inet fw4 input_wan | grep 'Allow-SSH-LAN172'   # 应无输出
 6. 禁止交互式命令（`vi` / `passwd` / 多行 `cat >` / `top`）；用 `uci`、单行 `echo`、非交互命令替代。
 7. 同一命令连续 2 次 `timed_out` 或输出未收敛、权限错误、只读文件系统 → 立即停止并报告原因。
 8. 跨主机验收由另一台同网段主机执行；串口侧不能自证，报告里据实写 `pass` / `fail` / `pending`。
+9. 多串口时按 `aliases[].description` 选路，别名即 `session`；不得向用途不明或 `present=false` 的别名发写命令。
 
 ---
 
@@ -192,7 +218,9 @@ nft list chain inet fw4 input_wan | grep 'Allow-SSH-LAN172'   # 应无输出
 
 | 症状 | 处理 |
 |---|---|
-| 打开后乱码 / 无输出 | 回读 `settings` 的波特率，1500000 必须显式传；驱动静默降速会打 `baudrate_mismatch` 警告 |
+| 打开后乱码 / 无输出 | 回读 `settings` 的波特率，确认别名段里 1500000 已声明或显式传；驱动静默降速会打 `baudrate_mismatch` 警告 |
+| `aliases[]` 为空 | `--config` 路径不对或配置未加载；查 `uart_devices` 的 `config_file`，重启 MCP 服务 |
+| `present=false` | 别名声明的端口当前未接入；`uart_ports` 的 `ports[]` 才是实际在位设备，改配置后再开 |
 | 收不到 `login:` | 发 `hex="0d"` 唤醒；再用 `uart_log(pattern="login:", follow_s=3)` 等 |
 | 只拿到半句 | 提高 `limit`，或用 `since_seq = last_seq+1` 再取一次；服务侧已行化，不需手动拼接分片 |
 | 命令 A 读到命令 B 的内容 | 每条命令用独立的 `since_seq` 起点；长快照用 `grep` + `head` 收窄 |

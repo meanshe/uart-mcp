@@ -1,6 +1,7 @@
 # uart-mcp 技术规范（Spec）
 
-> 版本 v2.0 ｜ 2026-12-18 ｜ 状态：双工采集模型已实现
+> 版本 v3.0 ｜ 2026-12-18 ｜ 状态：多串口别名 + 双工采集模型已实现
+> v3.0 变更：配置精简为 `[port.<别名>]` 端口声明；别名即会话 id，agent 按 description 选串口；修复带前缀配置键被忽略的缺陷。
 > v2.0 变更：工具 13 → 10（8 核心 + 2 可选扩展）；取消消费型读，改为追加日志 + seq 游标；串口数据实时落盘。
 > 本文件是 uart-mcp 的**唯一事实来源**：目录结构、MCP 工具契约、错误码、配置字段、构建矩阵与验收口径均以本文为准。
 
@@ -21,6 +22,7 @@
 | Q9 | 配置/日志/传输/验收 | 全按推荐：`.conf`、stderr 分级、stdio 默认 + HTTP Bearer、mock self-test |
 | Q10 | `targets.json` 与打包 | 按推荐「是」执行（用户未单独作答，按默认推荐落地，可撤回） |
 | Q11 | 交互模型（v2.0） | 放弃请求-响应 RPC 伪装：采集旁路 + 发送纯写 + `uart_log` 按 seq 增量查；工具收敛为 8 核心 + 2 可选 |
+| Q12 | 配置与多串口（v3.0） | 配置只声明 `[port.<别名>]` 段，参数走内置默认；别名即会话 id，同时打开多路串口互不干扰；`uart_ports` / `uart_devices` 给出别名目录供 agent 选路 |
 
 ### 0.1 由环境事实钉死的硬约束（非决策项）
 
@@ -137,10 +139,34 @@ uart-mcp/
 - 键统一 `UART_MCP_` 前缀，避免与宿主机同名变量冲突。
 - 优先级：**进程环境变量 > 配置文件 > 内置默认值**。
 - 候选路径（`--config` 非空时只用该路径）：`./config/uart-mcp.conf` → `./uart-mcp.conf` → `~/.config/uart-mcp/uart-mcp.conf`；命中第一个存在的文件即返回，**不合并多个文件**。
-- 解析器：逐行 `strings.Cut(raw, "=")` 取首个 `=`（值里可含 `=`）；无 `=` 报带行号错误；**不剥行内 `#` 注释**（值里的 `#` 会保留），故配置文件里禁止写行内注释。
+- 解析器：逐行 `strings.Cut(raw, "=")` 取首个 `=`（值里可含 `=`）；无 `=` 报带行号错误；**不剥行内 `#` 注释**（值里的 `#` 会保留），故配置文件里禁止写行内注释。顶层键统一去 `UART_MCP_` 前缀并大写后入表；段内键统一小写；段名保留原样。
+- 段：`[port.<别名>]` 声明串口，`[at.preset.*]` 声明 AT 预设；两者共用同一解析器，段内缺 `port` 的端口段忽略并告警。
 - `Redact()` 输出可安全写日志的快照，**绝不含 token / 凭据**。
 
-### 4.2 字段表（默认值取自 serial-mcp / ssh-mcp 基线）
+### 4.2 配置文件内容（v3.0 精简）
+
+配置文件**只做一件事：声明要用的串口**。每个段是一路串口，段名即别名，别名就是会话 id：
+
+```ini
+# 优先级：环境变量 > 本文件 > 内置默认；支持 ${VAR} 展开、# 行注释。
+[port.console]
+port = COM13
+baudrate = 1500000
+description = FriendlyWrt 板卡调试串口 CH340，登录 console
+
+[port.mcu]
+port = COM99
+baudrate = 115200
+description = 示例串口，未接入时 uart_ports 标记 present=false
+```
+
+`[port.<alias>]` 段键：`port`（必填，别名也叫 `device`）/ `baudrate` / `bytesize` / `parity` / `stopbits` / `flow_control` / `mode` / `timeout_s` / `description` / `note`。未写的键用内置默认；`description` 是 agent 判断「与哪路串口通信」的依据；`uart_open` 的显式入参优先级高于段内声明。
+
+全局键**默认不写进配置文件**，只有 4 个常用项必要时写：`UART_MCP_LOG_LEVEL`、`UART_MCP_CAPTURE_DIR`、`UART_MCP_SESSION_TTL_S`（长期 `tail -F` 设 0）、`UART_MCP_AT_PRESET_FILE`。顶层键在解析时统一去 `UART_MCP_` 前缀并大写，与环境变量同名同口径；**带前缀的配置文件键此前被静默忽略，v3.0 已修复**。
+
+### 4.3 高级可调项（内置默认；仅用环境变量覆盖，不写进配置文件）
+
+下表是唯一事实来源，保证「配置精简」不等于「能力消失」。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -167,7 +193,6 @@ uart-mcp/
 | `UART_MCP_AT_DEFAULT_RETRIES` | 0 | AT 默认重试次数 |
 | `UART_MCP_AT_RETRY_INTERVAL_MS` | 200 | 重试间隔 |
 | `UART_MCP_AT_PRESET_FILE` | 空 | 独立预设文件；留空只读配置内 `[at.preset.*]` 段 |
-| `UART_MCP_PORTS_FILE` | 空 | 端口别名登记文件（JSON）；留空用 `config/ports.json` |
 | `UART_MCP_LOG_LEVEL` | info | debug/info/warn/error，可由 `--log-level` 覆盖 |
 | `UART_MCP_LOG_DIR` | 空 | **服务端运行日志**落盘目录（生成 `uart-mcp.log`，目录 0700）；留空只写 stderr。`--log-file` 优先 |
 | `UART_MCP_CAPTURE_ENABLED` | 1 | 串口数据实时采集旁路开关；置 0 只保留内存日志 |
@@ -179,7 +204,7 @@ uart-mcp/
 | `UART_MCP_MCP_PORT` | 8767 | HTTP 端口 |
 | `UART_MCP_TOKEN_FILE` | 空 | Bearer token 文件，**配置文件内不写 token 明文** |
 
-### 4.3 预设段语法
+### 4.4 预设段语法
 
 ```ini
 [at.preset.ati]
@@ -200,7 +225,8 @@ line_ending = crlf
 
 ## 5. 会话模型、双工交互与状态机
 
-- `uart_open` 返回 `session_id`（格式 `s<序号>`），后续所有工具都带 `session`；`uart_close` 显式释放。
+- `uart_open` 的 `session` **等于配置别名**（直接按物理端口打开时等于去 `/dev/` 前缀的端口名），后续所有工具都用这个 `session`；`uart_close` 显式释放。
+- 多串口：每路别名一个会话，采集、日志、seq 游标互相独立；`uart_send` / `uart_log` 带不同别名即与不同板卡通信。`MAX_SESSIONS` 是唯一并发上限。
 - 状态：`opening → ready → (busy) → closing → closed`；读线程异常退出置 `dead`。
 - 同一物理端口**只允许一个活动会话**，重复 open 返回 `PORT_BUSY` 并提示先 `uart_close`。
 - `MAX_SESSIONS` 与 `SESSION_TTL_S` 由 reaper 周期性回收；进程退出时**自动关闭全部句柄并恢复 RTS / RS485 方向态**（见 §9.3 回滚）。长期 `tail -F` 观察 console 需把 `SESSION_TTL_S` 置 0。
@@ -216,7 +242,7 @@ UART 物理层全双工；v1.0 的「消费型读 + 发送内等待」把 TX/RX 
 行化：`
 ` 切行、剥行尾 ``，未终止半行按方向分别保留，静止 0.2s 或超 64KB 强制成行；跨 32B 分片的关键词在合并后的行上匹配。`no_echo` 用已登记 TX 行文本精确排除终端命令行回显，替代 v1.0 的哨兵拆分。
 
-标准交互链：`uart_ports → uart_open → uart_send(返回 tx_seq) → uart_log(since_seq = tx_seq+1, pattern, follow_s) → uart_close`；人侧 `tail -F <capture_raw>` 并行读同一份数据。
+标准交互链：`uart_ports`(看 `aliases[]` 选路) → `uart_open {port: "console"}` → `uart_send {session: "console"}`(返回 `tx_seq`) → `uart_log {session: "console", since_seq: tx_seq+1, pattern, follow_s}` → `uart_close {session: "console"}`；人侧 `tail -F <capture_raw>` 并行读同一份数据。多串口时对每个别名各跑一条链，互不阻塞。
 
 ---
 
@@ -225,23 +251,23 @@ UART 物理层全双工；v1.0 的「消费型读 + 发送内等待」把 TX/RX 
 > 所有 Output 均含 `ok`（bool，恒出现）、`code` / `message` / `hint`（string，omitempty，失败时非空）。下表「返回」列只列业务字段。
 > 所有 Input schema 由 `jsonschema` tag 自动推断，`additionalProperties=false`；标 `*` 者为必填。
 > 核心 8 个：`uart_ports` / `uart_open` / `uart_close` / `uart_sessions` / `uart_config` / `uart_control` / `uart_send` / `uart_log`。
-> 可选扩展 2 个：`uart_devices`（别名登记，可配置化）/ `uart_at_run`（AT 模组专用，与 console 场景互斥）。
+> 可选扩展 2 个：`uart_devices`（别名目录，配置驱动）/ `uart_at_run`（AT 模组专用，与 console 场景互斥）。
 
 ### 6.1 `uart_ports` — 枚举串口设备（核心）
 
-描述：列出本机可用串口：设备名、描述、硬件 ID、VID/PID、是否被占用。
+描述：列出本机可用串口，以及配置声明的别名目录 `aliases[]`（`name` / `description` / `present` / `active`）。agent 按 `description` 决定与哪路串口通信，随后直接用别名当 `session`。
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `include_busy` | bool | false | 是否包含已被本进程占用的端口 |
 
-返回：`ports[]`（`device` / `description` / `hwid` / `vid` / `pid` / `serial_number` / `manufacturer` / `product` / `location` / `busy` / `source`）、`count`、`environment`（`os_name` / `platform` / `native_backend`）、`backend`（`name` / `rs485_mode` / `rs485_capability`）。
+返回：`ports[]`（同上，另含 `alias`：该物理端口在配置里登记的别名）、`aliases[]`（`name` / `port` / `description` / `baudrate` / `note` / `session` / `active` / `present`）、`count`、`environment`、`backend`。`present=false` 表示别名声明的端口当前未接入。
 
 ### 6.2 `uart_open` — 打开串口、建立会话并自动开始采集（核心）
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `port`* | string | — | 物理端口名或登记别名 |
+| `port`* | string | — | 配置别名（推荐）或物理端口名；别名段的声明覆盖内置默认 |
 | `baudrate` | int | 115200 | 标准速率表，含 ARM SoC 调试口常用的 1500000 |
 | `bytesize` | int | 8 | 数据位 5/6/7/8 |
 | `parity` | string | N | N/E/O/M/S |
@@ -250,13 +276,13 @@ UART 物理层全双工；v1.0 的「消费型读 + 发送内等待」把 TX/RX 
 | `mode` | string | rs232 | rs232 / rs485 |
 | `timeout_s` | number | 1 | 底层读超时（秒） |
 
-返回：`session` / `port` / `target` / `source` / `settings` / `rs485` 快照 / `capture_raw` / `capture_jsonl` / `capture_error` / `capture_enabled` / `bytes_rx` / `bytes_tx` / `lines` / `last_seq` / `created` / `open`。
+返回：`session`（别名即 id）/ `alias` / `port` / `target` / `source`（`alias` / `direct`）/ `settings` / `rs485` 快照 / `capture_raw` / `capture_jsonl` / `capture_error` / `capture_enabled` / `bytes_rx` / `bytes_tx` / `lines` / `last_seq` / `created` / `open`。
 
 ### 6.3 `uart_close` — 关闭会话（核心）
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `session`* | string | — | 会话 id |
+| `session`* | string | — | 会话 id（别名或物理端口名） |
 | `all` | bool | false | 关闭全部会话 |
 
 返回：`closed[]`、`already_closed[]`、`not_found[]`、`bytes_rx`、`bytes_tx`、`close_error`（仅失败时）。关闭时排空采集队列并 flush 残留半行；**日志文件保留**。
@@ -264,7 +290,7 @@ UART 物理层全双工；v1.0 的「消费型读 + 发送内等待」把 TX/RX 
 ### 6.4 `uart_sessions` — 列出会话（核心）
 
 入参：`include_closed`（bool，默认 false）、`limit`（int，默认 50）。
-返回：`sessions[]`（含 `lines` / `dropped_lines` / `pending_bytes` / `last_seq` 与 `capture_*` 状态）、`total`、`active`、`max_sessions`、`reaper_interval_s`。
+返回：`sessions[]`（含 `alias`、`lines` / `dropped_lines` / `pending_bytes` / `last_seq` 与 `capture_*` 状态）、`total`、`active`、`max_sessions`、`reaper_interval_s`。
 
 ### 6.5 `uart_config` — 查询或修改串口与 RS485 参数（核心）
 
@@ -336,14 +362,11 @@ UART 物理层全双工；v1.0 的「消费型读 + 发送内等待」把 TX/RX 
 
 > 落盘文件：`capture_raw` 为纯原始字节流，可直接 `tail -F`；`capture_jsonl` 每行一条结构化记录，可直接 `grep -nE`。轮转后用 `tail -F`（跟文件名）而非 `tail -f`。
 
-### 6.9 `uart_devices` — 端口别名登记（可选扩展）
+### 6.9 `uart_devices` — 别名目录（可选扩展）
 
-| 入参 | 类型 | 默认 | 说明 |
-|---|---|---|---|
-| `action` | string | list | list / write |
-| `entries` | array<object> | — | `action=write` 时的登记项（`name` / `port` + 可选默认参数 + `note`） |
+入参：`action`（仅 `list`，默认 `list`）。**别名只在配置文件 `[port.<别名>]` 段声明，不提供运行时写入**；传 `write` 返回 `INVALID_ARG` 并指向配置段。
 
-返回：`entries[]`、`count`、`open_sessions[]`、`ports_file`。`write` 采用临时文件 + 原子 rename，写入失败返回 `INVALID_ARG` 并带权限提示。
+返回：`aliases[]`（同 `uart_ports` 的别名目录）、`count`、`open_sessions[]`、`config_file`（实际命中的配置文件路径，空表示全走内置默认）。
 
 ### 6.10 `uart_at_run` — 执行 AT 指令（可选扩展）
 
@@ -628,6 +651,14 @@ UTF-8 无 BOM、纯 LF、首行精确 `#!/usr/bin/env bash`、第二行注释说
 - [ ] `uart_log` schema 含 `since_seq` / `pattern` / `follow_s` / `no_echo` / `context` / `tail` / `dir`
 - [ ] 跨 32B 分片关键词合并成行后可命中；只读查询不消费日志；`no_echo` 排除命令行回显
 - [ ] `tail -F <capture_raw>` 与 `uart_log` 同时读同一会话互不干扰
+
+### W3.2 多串口别名（v3.0）
+
+- [ ] `[port.*]` 段解析为别名目录；`description` 与 `present` 出现在 `uart_ports` / `uart_devices` 返回
+- [ ] 配置文件中带 `UART_MCP_` 前缀的全局键生效（`TestPortSectionsAreAliasRegistry`）
+- [ ] 别名即 `session`：`uart_send {session: <别名>}` 未打开时返回 `SESSION_NOT_FOUND`
+- [ ] `uart_devices {action:"write"}` 被明确拒绝并指向配置段
+- [ ] 不同别名的会话、seq 游标、采集文件互相独立（无 `ports.json` / `PORTS_FILE`）
 
 ### W4 投放与打包
 
