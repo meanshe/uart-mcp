@@ -1,6 +1,7 @@
 # uart-mcp 技术规范（Spec）
 
-> 版本 v1.0 ｜ 2026-11-16 ｜ 状态：已确认共识，进入实现
+> 版本 v2.0 ｜ 2026-12-18 ｜ 状态：双工采集模型已实现
+> v2.0 变更：工具 13 → 10（8 核心 + 2 可选扩展）；取消消费型读，改为追加日志 + seq 游标；串口数据实时落盘。
 > 本文件是 uart-mcp 的**唯一事实来源**：目录结构、MCP 工具契约、错误码、配置字段、构建矩阵与验收口径均以本文为准。
 
 ---
@@ -19,6 +20,7 @@
 | Q8 | AT 执行 | A：同步 `uart_at_run`；超时与重试耗尽是**正常结果**，不是异常 |
 | Q9 | 配置/日志/传输/验收 | 全按推荐：`.conf`、stderr 分级、stdio 默认 + HTTP Bearer、mock self-test |
 | Q10 | `targets.json` 与打包 | 按推荐「是」执行（用户未单独作答，按默认推荐落地，可撤回） |
+| Q11 | 交互模型（v2.0） | 放弃请求-响应 RPC 伪装：采集旁路 + 发送纯写 + `uart_log` 按 seq 增量查；工具收敛为 8 核心 + 2 可选 |
 
 ### 0.1 由环境事实钉死的硬约束（非决策项）
 
@@ -78,12 +80,12 @@ uart-mcp/
     │   ├── logx/       只写 stderr 的结构化日志
     │   ├── mcperrors/  26 个业务错误码与唯一渲染出口
     │   ├── config/     .conf 加载、优先级、Redact
-    │   ├── contracts/  13 组 Input/Output，纯 struct，不 import SDK
-    │   ├── uart/       端口枚举、参数、环形缓冲、帧提取、会话
+    │   ├── contracts/  10 组 Input/Output，纯 struct，不 import SDK
+    │   ├── uart/       端口枚举、参数、追加日志、采集落盘、会话
     │   │   ├── platform_linux.go     termios + TIOCSRS485
     │   │   └── platform_windows.go   kernel32 DCB + RTS 翻转降级
     │   ├── at/         预设、匹配、重试、结果解析
-    │   ├── tools/      13 个纯业务 Handler，不 import SDK
+    │   ├── tools/      10 个纯业务 Handler，不 import SDK
     │   ├── mcp/        framework.go —— 唯一 import MCP SDK 的文件
     │   └── cli/        cobra 根命令 / serve / version / token
     └── tests/          单元测试 + 进程内端到端 + stdout 纯净断言
@@ -114,12 +116,12 @@ uart-mcp/
 | 层 | 包 | 职责 | 是否 import MCP SDK |
 |---|---|---|---|
 | 协议适配 | `internal/mcp` | `sdk.NewServer` + 唯一一处泛型 `register[In,Out]` → `sdk.AddTool` | **是（唯一）** |
-| 契约 | `internal/contracts` | 13 组 In/Out struct，`json` + `jsonschema` tag | 否 |
+| 契约 | `internal/contracts` | 10 组 In/Out struct，`json` + `jsonschema` tag | 否 |
 | 业务 | `internal/tools` | 纯函数 `Handler[In,Out]`，不碰 SDK，便于单测 | 否 |
-| 能力 | `internal/uart` / `internal/at` / `internal/session` | 串口、AT、会话 | 否 |
+| 能力 | `internal/uart` / `internal/at` | 串口平台层、`log.go` 追加日志、`capture.go` 采集落盘、会话、AT | 否 |
 | 基础设施 | `config` / `logx` / `mcperrors` / `version` / `cli` | 配置、日志、错误、版本、命令 | 否 |
 
-- 工具注册：`sdk.AddTool(srv, &sdk.Tool{Name, Description}, handler)`，集中在 `internal/mcp/framework.go`，13 次泛型 `register[...]` 调用，**实际 `AddTool` 只在泛型函数内出现 1 次**。
+- 工具注册：`sdk.AddTool(srv, &sdk.Tool{Name, Description}, handler)`，集中在 `internal/mcp/framework.go`，10 次泛型 `register[...]` 调用，**实际 `AddTool` 只在泛型函数内出现 1 次**。
 - `Handler[In,Out] = func(ctx, *Runtime, In) (Out, error)`。
 - **成功** `return out, nil` → SDK 填 `StructuredContent` + JSON 文本块；**失败** `return out, err` → SDK 填 `IsError=true` 文本块（`err.Error()`），且**不填 StructuredContent**。因此错误三要素必须进 `err.Error()` 文本。
 - ⚠️ SDK 推断的 schema 默认 `additionalProperties=false`：**任何废弃/兼容字段都必须显式声明**，否则调用在进 handler 前即被拒（参考 `ssh-mcp/contracts/types.go:179-182`）。
@@ -152,7 +154,7 @@ uart-mcp/
 | `UART_MCP_DEFAULT_WAIT_MS` | 1000 | 未指定 `wait_ms` 时的默认等待 |
 | `UART_MCP_MAX_READ_S` | 60 | `duration_s` 上限 |
 | `UART_MCP_MAX_WAIT_MS` | 30000 | `wait_ms` 上限 |
-| `UART_MCP_BUFFER_BYTES` | 65536 | 环形缓冲容量，超出丢最旧并计入 `dropped_bytes` |
+| `UART_MCP_MAX_LOG_LINES` | 4096 | 内存追加日志保留行数，超出丢最旧并计入 `dropped_lines` |
 | `UART_MCP_MAX_SESSIONS` | 16 | 同时存在的最大会话数 |
 | `UART_MCP_SESSION_TTL_S` | 900 | 空闲回收（秒） |
 | `UART_MCP_REAPER_INTERVAL_S` | 15 | 回收扫描间隔 |
@@ -167,7 +169,12 @@ uart-mcp/
 | `UART_MCP_AT_PRESET_FILE` | 空 | 独立预设文件；留空只读配置内 `[at.preset.*]` 段 |
 | `UART_MCP_PORTS_FILE` | 空 | 端口别名登记文件（JSON）；留空用 `config/ports.json` |
 | `UART_MCP_LOG_LEVEL` | info | debug/info/warn/error，可由 `--log-level` 覆盖 |
-| `UART_MCP_LOG_DIR` | 空 | 日志落盘目录（生成 `uart-mcp.log`，目录 0700）；留空只写 stderr。`--log-file` 优先 |
+| `UART_MCP_LOG_DIR` | 空 | **服务端运行日志**落盘目录（生成 `uart-mcp.log`，目录 0700）；留空只写 stderr。`--log-file` 优先 |
+| `UART_MCP_CAPTURE_ENABLED` | 1 | 串口数据实时采集旁路开关；置 0 只保留内存日志 |
+| `UART_MCP_CAPTURE_DIR` | `~/.uart-mcp/capture` | **串口数据日志**目录（0700），必须避开安装态（安装态禁本地数据文件） |
+| `UART_MCP_CAPTURE_MAX_BYTES` | 67108864 | raw 文件轮转阈值（字节），轮转后用 `tail -F` 而非 `tail -f` |
+| `UART_MCP_CAPTURE_RETENTION` | 3 | 轮转保留份数 |
+| `UART_MCP_CAPTURE_QUEUE_SIZE` | 1024 | 采集有界队列深度；满则丢弃并计 `capture_dropped`，绝不阻塞读线程 |
 | `UART_MCP_MCP_BIND` | 127.0.0.1 | HTTP 绑定地址 |
 | `UART_MCP_MCP_PORT` | 8767 | HTTP 端口 |
 | `UART_MCP_TOKEN_FILE` | 空 | Bearer token 文件，**配置文件内不写 token 明文** |
@@ -187,27 +194,40 @@ line_ending = crlf
 ```
 
 > 段名 `[at.preset.<name>]`；`cmd` 必填，其余可省。预设文件与配置文件共用同一解析器。
-> 运行时 `uart_at_presets {action:"register"}` 可临时注册，**仅进程内有效，不写盘**。
+> 预设仅来自配置文件 `[at.preset.*]` 段或 `UART_MCP_AT_PRESET_FILE`，**不提供运行时注册**。
 
 ---
 
-## 5. 会话模型与状态机
+## 5. 会话模型、双工交互与状态机
 
 - `uart_open` 返回 `session_id`（格式 `s<序号>`），后续所有工具都带 `session`；`uart_close` 显式释放。
 - 状态：`opening → ready → (busy) → closing → closed`；读线程异常退出置 `dead`。
 - 同一物理端口**只允许一个活动会话**，重复 open 返回 `PORT_BUSY` 并提示先 `uart_close`。
-- 每个会话一个后台读 goroutine：读超时 100ms，读到数据写入环形缓冲并登记 record（seq / t / len），超时无数据继续轮询。
-- `MAX_SESSIONS` 与 `SESSION_TTL_S` 由 reaper 周期性回收；进程退出时**自动关闭全部句柄并恢复 RTS / RS485 方向态**（见 §9.3 回滚）。
-- 读写并发由会话内互斥锁保护；同一会话的 AT 执行串行化，避免响应串扰。
+- `MAX_SESSIONS` 与 `SESSION_TTL_S` 由 reaper 周期性回收；进程退出时**自动关闭全部句柄并恢复 RTS / RS485 方向态**（见 §9.3 回滚）。长期 `tail -F` 观察 console 需把 `SESSION_TTL_S` 置 0。
+
+### 5.1 双工模型（v2.0 核心）
+
+UART 物理层全双工；v1.0 的「消费型读 + 发送内等待」把 TX/RX 耦合在共享缓冲上，导致发送必须等、读完数据即消失、人与 agent 不能同时看。v2.0 三条解耦规则：
+
+1. **采集旁路**：每会话一个后台读 goroutine，读到的字节无条件进 `internal/uart/log.go` 的追加日志；写出的字节同样入日志（`dir=tx`）。有界队列 + 单写 goroutine 把 `raw`（纯原始字节流，供 `tail -F`）与 `jsonl`（每行 `seq/t/dir/len/text`）落盘。落盘失败降级为内存日志并告警 + 计 `capture_dropped`，**绝不阻塞串口读、不影响会话**（§9.5 不静默假装成功）。
+2. **发送纯写**：`uart_send` 只调 `Session.Write`，不加 `OpLock`、不等响应、不取走任何数据；返回 `tx_seq`（发送完成时的日志游标）。
+3. **查询只读**：`uart_log` 是唯一「看输出」入口，唯一游标是单调 `seq`；`since_seq` 可反复使用，不消费数据。`follow_s` 是服务端长轮询（等新行），stdio 传输下 MCP 无主动推送通道。
+
+行化：`
+` 切行、剥行尾 ``，未终止半行按方向分别保留，静止 0.2s 或超 64KB 强制成行；跨 32B 分片的关键词在合并后的行上匹配。`no_echo` 用已登记 TX 行文本精确排除终端命令行回显，替代 v1.0 的哨兵拆分。
+
+标准交互链：`uart_ports → uart_open → uart_send(返回 tx_seq) → uart_log(since_seq = tx_seq+1, pattern, follow_s) → uart_close`；人侧 `tail -F <capture_raw>` 并行读同一份数据。
 
 ---
 
-## 6. MCP 工具契约（13 个）
+## 6. MCP 工具契约（10 个：8 核心 + 2 可选扩展）
 
 > 所有 Output 均含 `ok`（bool，恒出现）、`code` / `message` / `hint`（string，omitempty，失败时非空）。下表「返回」列只列业务字段。
 > 所有 Input schema 由 `jsonschema` tag 自动推断，`additionalProperties=false`；标 `*` 者为必填。
+> 核心 8 个：`uart_ports` / `uart_open` / `uart_close` / `uart_sessions` / `uart_config` / `uart_control` / `uart_send` / `uart_log`。
+> 可选扩展 2 个：`uart_devices`（别名登记，可配置化）/ `uart_at_run`（AT 模组专用，与 console 场景互斥）。
 
-### 6.1 `uart_ports` — 枚举串口设备
+### 6.1 `uart_ports` — 枚举串口设备（核心）
 
 描述：列出本机可用串口：设备名、描述、硬件 ID、VID/PID、是否被占用。
 
@@ -217,16 +237,12 @@ line_ending = crlf
 
 返回：`ports[]`（`device` / `description` / `hwid` / `vid` / `pid` / `serial_number` / `manufacturer` / `product` / `location` / `busy` / `source`）、`count`、`environment`（`os_name` / `platform` / `native_backend`）、`backend`（`name` / `rs485_mode` / `rs485_capability`）。
 
-> 注：参考实现 `serial_ports` 的 `include_raw` 是 no-op（`PortInfo.to_dict()` 不含 `raw`），**不复制该开关**。
-
-### 6.2 `uart_open` — 打开串口并建立会话
-
-描述：打开一个串口并建立会话。可用物理端口名（COM3 / /dev/ttyUSB0）或登记别名。
+### 6.2 `uart_open` — 打开串口、建立会话并自动开始采集（核心）
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `port`* | string | — | 物理端口名或登记别名 |
-| `baudrate` | int | 115200 | 波特率（标准速率表，含 ARM SoC 调试口常用的 1500000） |
+| `baudrate` | int | 115200 | 标准速率表，含 ARM SoC 调试口常用的 1500000 |
 | `bytesize` | int | 8 | 数据位 5/6/7/8 |
 | `parity` | string | N | N/E/O/M/S |
 | `stopbits` | number | 1 | 1 / 1.5 / 2 |
@@ -234,25 +250,25 @@ line_ending = crlf
 | `mode` | string | rs232 | rs232 / rs485 |
 | `timeout_s` | number | 1 | 底层读超时（秒） |
 
-返回：`session` / `port` / `target` / `source`（direct\|registry）/ `settings`（上述 6 项）/ `mode` / `rs485` 能力快照 / `bytes_rx` / `bytes_tx` / `dropped_bytes` / `buffered_bytes` / `records` / `created` / `open`。
+返回：`session` / `port` / `target` / `source` / `settings` / `rs485` 快照 / `capture_raw` / `capture_jsonl` / `capture_error` / `capture_enabled` / `bytes_rx` / `bytes_tx` / `lines` / `last_seq` / `created` / `open`。
 
-### 6.3 `uart_close` — 关闭会话
+### 6.3 `uart_close` — 关闭会话（核心）
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `session`* | string | — | 会话 id |
 | `all` | bool | false | 关闭全部会话 |
 
-返回：`closed[]`、`already_closed[]`、`not_found[]`、`bytes_rx`、`bytes_tx`、`close_error`（仅失败时）。
+返回：`closed[]`、`already_closed[]`、`not_found[]`、`bytes_rx`、`bytes_tx`、`close_error`（仅失败时）。关闭时排空采集队列并 flush 残留半行；**日志文件保留**。
 
-### 6.4 `uart_sessions` — 列出会话
+### 6.4 `uart_sessions` — 列出会话（核心）
 
 入参：`include_closed`（bool，默认 false）、`limit`（int，默认 50）。
-返回：`sessions[]`（同 6.2 快照）、`total`、`active`、`max_sessions`、`reaper_interval_s`。
+返回：`sessions[]`（含 `lines` / `dropped_lines` / `pending_bytes` / `last_seq` 与 `capture_*` 状态）、`total`、`active`、`max_sessions`、`reaper_interval_s`。
 
-### 6.5 `uart_config` — 读取或修改串口参数
+### 6.5 `uart_config` — 查询或修改串口与 RS485 参数（核心）
 
-描述：查询或运行中修改串口参数；修改前 drain 缓冲，失败自动回滚到原参数。**不带任何改参字段时是纯查询**：`changed=false`、不清空缓冲、不下发 DCB。
+描述：空参是纯查询（`changed=false`）；带参改波特率/数据位/停止位/校验/流控/读超时，并可设置电气模式与 RS485 方向参数。失败自动回滚到原参数。
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
@@ -264,12 +280,14 @@ line_ending = crlf
 | `flow_control` | string | 空 | 空表示不改 |
 | `mode` | string | 空 | 空表示不改；rs232 / rs485 |
 | `timeout_s` | number | 0 | 0 / 不传表示不改；有效值 > 0 |
+| `rts_active_high` | bool | — | 不传表示不改（指针区分 false） |
+| `delay_before_ms` | int | 0 | 0 表示不改 |
+| `delay_after_ms` | int | 0 | 0 表示不改 |
+| `auto_direction` | bool | — | 不传表示不改 |
 
-返回：`session`、`changed`（bool）、`settings`（生效后的完整参数）、`mode`、`rolled_back`（bool）、`rs485` 能力快照。
+返回：`session`、`changed`、`settings`、`rs485` 快照、`rolled_back`、`note`（能力降级说明）。原 `uart_rs485_config` 已合并入本工具。
 
-### 6.6 `uart_send` — 发送原始数据
-
-描述：向串口发送数据（文本 / 十六进制），可按 any/line/until 等待响应。
+### 6.6 `uart_send` — 发送数据（核心，纯写不等待）
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
@@ -278,31 +296,13 @@ line_ending = crlf
 | `hex` | string | 空 | 十六进制串，可含空格 / `0x` 前缀 |
 | `encoding` | string | utf-8 | 文本编码 |
 | `line_ending` | string | 空 | none/nl/cr/lf/crlf 或自定义；不传则**不追加** |
-| `wait_ms` | int | 1000 | 留空用默认 1000；显式 `0` 表示不等待响应（用指针区分「未传」与 0） |
-| `wait_mode` | string | any | any / line / until |
-| `until` | string | 空 | `wait_mode=until` 时的分隔符（字符串或 `0x` 十六进制） |
 
-返回：`session`、`sent_bytes`、`sent_hex`、`payload_bytes`、`payload_hex`、`line_ending`、`wait_mode`、`wait_ms`、`timed_out`、`response_bytes`、`response_text`、`response_hex`。
+返回：`session`、`sent_bytes`、`sent_hex`、`payload_bytes`、`payload_hex`、`line_ending`、`tx_seq`。
 
-> **边界**：`text`/`hex` 都为空 → `INVALID_ARG`；hex 奇数长度或非法字符 → `INVALID_ARG` 并带 hint，**不落到兜底异常**（参考实现 `tools.py:338` 缺 try/except，此处修复）。帧语义：`any` 收到任意数据即成帧；`line` 到第一个 `\n`（含）；`until` 到分隔符之前（**不含**分隔符）。无响应 `timed_out=true` 不是错误。
+> **边界**：`text`/`hex` 都为空 → `INVALID_ARG`；hex 奇数长度或非法字符 → `INVALID_ARG` 并带 hint。
+> `tx_seq` 是发送完成时的最后一行序号；用 `uart_log {since_seq: tx_seq+1}` 读其后的输出。发送本身不返回响应内容。
 
-### 6.7 `uart_read` — 读取串口数据
-
-描述：读取串口数据（取走并清空缓冲）。可等待指定时长。无数据不是错误。**交互式命令输出可能分多次到达，需多次 `uart_read` 拼接**。
-
-| 入参 | 类型 | 默认 | 说明 |
-|---|---|---|---|
-| `session`* | string | — | 会话 id |
-| `duration_s` | number | 0 | 等待**首字节**的最长秒数，0 立即返回；收到任意字节即取走当前缓冲全部内容并立即返回，**不是采集窗口** |
-| `mode` | string | text | text / hex |
-| `encoding` | string | utf-8 | 文本编码 |
-| `errors` | string | replace | replace / ignore / strict |
-| `clear` | bool | false | 读前先清空缓冲 |
-| `save` | string | 空 | 把读到的原始字节保存到此路径（0600） |
-
-返回：`session`、`bytes`、`mode`、`text`、`hex`、`timed_out`、`dropped_bytes`、`buffered_bytes`、`last_seq`、`saved_to`（仅当给 `save`）。
-
-### 6.8 `uart_control` — 控制 DTR / RTS
+### 6.7 `uart_control` — 控制 DTR / RTS（核心）
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
@@ -314,12 +314,29 @@ line_ending = crlf
 
 返回：`line`、`action`、`value`、`previous_value`（仅 toggle）、`duration_ms` / `elapsed_s`（仅 pulse）、`source`（hardware-readback \| software-tracked）、`backend`。
 
-### 6.9 `uart_log` — 查询接收记录（只读，不清空）
+### 6.8 `uart_log` — 查询追加日志（核心，唯一查询入口）
 
-入参：`session`*、`since_s`、`until_s`、`from_seq`、`count`、`max_records`、`grep`、`encoding`、`errors`、`mode`。
-返回：`records[]`（`seq` / `t` / `len`）、`record_count`、`bytes`、`first_seq`、`last_seq`、`text`、`hex`、各过滤条件回显、`dropped_bytes`、`buffered_bytes`。
+描述：只读、不消费。RE2 正则过滤、`since_seq` 增量读、tail/context/反选、`no_echo` 排除命令回显、`follow_s` 长轮询等新行。
 
-### 6.10 `uart_devices` — 端口别名登记
+| 入参 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `session`* | string | — | 会话 id |
+| `since_seq` | int | 0 | 只取序号不小于该值的行 |
+| `pattern` | string | 空 | RE2 正则；只保留匹配的行 |
+| `invert` | bool | false | 反转匹配结果 |
+| `context` | int | 0 | 命中行前后各保留 N 行 |
+| `tail` | int | 0 | 先只取最近 N 行再过滤 |
+| `limit` | int | 200 | 最多返回行数 |
+| `follow_s` | float | 0 | 无匹配行时等待新行的最长秒数（受 `MAX_READ_S` 钳位） |
+| `dir` | string | rx | rx / tx |
+| `mode` | string | text | text / hex |
+| `no_echo` | bool | false | 排除与已发送命令行文本相同的终端回显行 |
+
+返回：`lines[]`（`seq` / `t` / `dir` / `len` / `text`）、`line_count`、`bytes`、`text`、`hex`、`first_seq`、`last_seq`、`next_seq`、`candidates`、`timed_out`、`capture_raw`、`capture_jsonl`、`capture_error`、`capture_dropped`。
+
+> 落盘文件：`capture_raw` 为纯原始字节流，可直接 `tail -F`；`capture_jsonl` 每行一条结构化记录，可直接 `grep -nE`。轮转后用 `tail -F`（跟文件名）而非 `tail -f`。
+
+### 6.9 `uart_devices` — 端口别名登记（可选扩展）
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
@@ -328,34 +345,9 @@ line_ending = crlf
 
 返回：`entries[]`、`count`、`open_sessions[]`、`ports_file`。`write` 采用临时文件 + 原子 rename，写入失败返回 `INVALID_ARG` 并带权限提示。
 
-### 6.11 `uart_rs485_config` — RS232/RS485 模式与方向控制
+### 6.10 `uart_at_run` — 执行 AT 指令（可选扩展）
 
-描述：查询或设置电气模式与半双工方向自动控制参数。
-
-| 入参 | 类型 | 默认 | 说明 |
-|---|---|---|---|
-| `session`* | string | — | 会话 id |
-| `mode` | string | 空 | 空=只查询；rs232 / rs485 |
-| `rts_active_high` | bool | true | 发送期间 RTS 有效电平（对应 `SER_RS485_RTS_ON_SEND` 极性） |
-| `delay_before_ms` | int | 0 | 置位后到发送的延时（毫秒） |
-| `delay_after_ms` | int | 0 | 发完到恢复接收的延时（毫秒） |
-| `auto_direction` | bool | true | 是否启用自动方向控制 |
-
-返回：`session`、`mode`、`auto_direction`、`backend`（kernel-ioctl \| rts-software \| unsupported）、`capability`（full \| degraded \| unsupported）、`rts_active_high`、`delay_before_ms`、`delay_after_ms`、`changed`、`rolled_back`、`hint`。
-
-### 6.12 `uart_at_presets` — AT 预设管理
-
-| 入参 | 类型 | 默认 | 说明 |
-|---|---|---|---|
-| `action` | string | list | list / get / register |
-| `name` | string | 空 | `get` / `register` 时的预设名 |
-| `preset` | object | — | `register` 时的预设体（`cmd` / `expect` / `error_re` / `captures` / `timeout_ms` / `retries` / `retry_interval_ms` / `mode` / `line_ending`） |
-
-返回：`presets[]`（`name` + 上述字段）、`count`、`source`（config \| file \| runtime）、`preset`（get/register 时）、`registered`（bool）。
-
-### 6.13 `uart_at_run` — 执行 AT 指令
-
-描述：同步完成「发送 → 等待匹配 → 重试 → 解析」。超时与重试耗尽是正常结果，不是异常。
+描述：同步完成「发送 → 按 seq 增量等匹配 → 重试 → 解析」。超时与重试耗尽是正常结果，不是异常。预设来自配置 `[at.preset.*]` 段（v1.0 的 `uart_at_presets` 与运行时 `register` 已删除）。
 
 | 入参 | 类型 | 默认 | 说明 |
 |---|---|---|---|
@@ -371,9 +363,10 @@ line_ending = crlf
 | `mode` | string | text | text / hex |
 | `line_ending` | string | crlf | 追加行尾 |
 
-返回：`matched`（bool）、`ok_result`（bool）、`captures`（object）、`error_code`（string，`+CME ERROR: 3` 抽出的 `3`）、`error_text`、`raw`、`duration_ms`、`attempts`、`timed_out`（bool）、`retry_exhausted`（bool）、`code`（`AT_TIMEOUT` / `AT_RETRY_EXHAUSTED` / `AT_ERROR_CODE`，成功为空）、`preset`、`cmd`。
+返回：`matched`、`ok_result`、`captures`、`error_code`、`error_text`、`raw`、`duration_ms`、`attempts`、`timed_out`、`retry_exhausted`、`code`（`AT_TIMEOUT` / `AT_RETRY_EXHAUSTED` / `AT_ERROR_CODE`，成功为空）、`preset`、`cmd`。
 
 > 长耗时调用：单次最长 `timeout_ms × (retries+1) + 间隔`，受 `UART_MCP_MAX_WAIT_MS` 钳位；MCP 客户端侧需相应放宽默认超时。
+> AT 事务在**发送前**取 `since = Log.LastSeq()+1`，随后只做只读增量查询，不清空、不消费，与旁路采集共存。
 
 ---
 
@@ -412,7 +405,7 @@ line_ending = crlf
 | **新增** | `AT_TIMEOUT` | 单次 AT 等待超时（**正常结果**，非 isError） | 增大 `timeout_ms` |
 | **新增** | `AT_RETRY_EXHAUSTED` | 重试耗尽（**正常结果**，非 isError） | 检查设备是否在线 / expect 是否匹配 |
 | **新增** | `AT_ERROR_CODE` | 命中 `ERROR` / `+CME ERROR: n` / `+CMS ERROR: n` | 按 `error_code` 查模块手册 |
-| **新增** | `PRESET_NOT_FOUND` | 预设名不存在 | 用 `uart_at_presets {action:"list"}` 查看 |
+| **新增** | `PRESET_NOT_FOUND` | 预设名不存在 | 检查配置文件 `[at.preset.*]` 段，或改用 cmd 直接给指令 |
 
 > 协议级错误（JSON-RPC `-32700/-32600/-32601/-32602/-32603`）由 SDK 处理，不在业务码表内。
 > 保留未使用的码仅为与参考实现错误体系对齐；spec 明确标注「串口侧不用」，避免误用。
@@ -427,6 +420,7 @@ line_ending = crlf
 - `line_ending` 映射：`none`→`""`、`nl`/`lf`→`\n`、`cr`→`\r`、`crlf`→`\r\n`；其它值按字面字节串使用。
 - **text 输出**：按 `encoding` + `errors`（replace/ignore/strict）解码；解码失败时把错误写进 `hex` 字段旁的说明，不伪造文本。
 - **不做 base64**（§1.2）。
+- **追加日志单位**：行（按 `\n` 切、剥行尾 `\r`），每行带单调 `seq` / 时刻 / 方向 / 原始字节；`text` 已剥行尾，`hex` 为原始字节小写连续串。
 
 ---
 
@@ -469,7 +463,7 @@ struct serial_rs485 {
 
 触发条件：ioctl 失败、RTS 操作失败、方向切换后无响应、参数修改失败。
 
-1. `uart_rs485_config { mode: "rs232" }` → 关闭 `SER_RS485_ENABLED`（Linux 重新下发 flags=0 的 `serial_rs485`；Windows 直接停止软件翻转）。
+1. `uart_config { mode: "rs232" }` → 关闭 `SER_RS485_ENABLED`（Linux 重新下发 flags=0 的 `serial_rs485`；Windows 直接停止软件翻转）。
 2. `uart_control { line: "rts", action: "reset" }` → 恢复 RTS 默认态，避免总线被长期占住。
 3. `uart_close { session: ... }` → 释放句柄（关闭时自动执行 1、2）。
 4. `uart_open { port: ..., mode: "rs232" }` → 以已验证可用的 RS232 状态重新打开。
@@ -483,7 +477,7 @@ struct serial_rs485 {
 
 ### 9.5 Windows 能力差异（不静默假装成功）
 
-`uart_rs485_config` 返回中 `capability` 三态：`full`（内核 ioctl）/ `degraded`（RTS 软件翻转）/ `unsupported`（后端不支持）；`unsupported` 时业务码为 `RS485_UNSUPPORTED`。
+`uart_config` 返回中 `capability` 三态：`full`（内核 ioctl）/ `degraded`（RTS 软件翻转）/ `unsupported`（后端不支持）；`unsupported` 时业务码为 `RS485_UNSUPPORTED`。
 
 ---
 
@@ -494,7 +488,7 @@ struct serial_rs485 {
 单次 `uart_at_run` 同步完成，内部串行化同一会话的 AT 调用：
 
 ```
-装载预设 → 编码负载(text|hex)+行尾 → 清缓冲 → 发送
+装载预设 → 编码负载(text|hex)+行尾 → 记录 seq 游标 → 发送
   → 循环读取直到 expect / error_re 命中 或 timeout_ms 到期
   → 未命中且 retries 未耗尽：等待 retry_interval_ms 后重发
   → 解析：命名捕获组 + 内置结果码提取
@@ -515,6 +509,8 @@ struct serial_rs485 {
 ---
 
 ## 11. 日志
+
+> 两类日志互不混淆：`UART_MCP_LOG_DIR` 落的是**服务端运行日志**（stderr 结构化）；`UART_MCP_CAPTURE_DIR` 落的是**串口数据日志**（`*.raw` / `*.jsonl`），供 `tail -F` 与 `uart_log` 使用。
 
 - 只写 **stderr**；stdio 模式下 **stdout 绝不写日志**（stdout 被 JSON-RPC 独占，任何非协议帧都会破坏握手）。
 - 格式：`<RFC3339 UTC> [LEVEL] <event> k1=v1 k2=v2 ...`，级别 `debug/info/warn/error`。
@@ -620,10 +616,18 @@ UTF-8 无 BOM、纯 LF、首行精确 `#!/usr/bin/env bash`、第二行注释说
 - [ ] `uart_ports` / `uart_open` / `uart_sessions` / `uart_close` 全流程
 - [ ] `uart_config` 改参与失败回滚
 - [ ] `uart_send` hex/text 两种模式、非法 hex 返回 `INVALID_ARG` 且带 hint
-- [ ] `uart_read` 的 `any/line/until` 帧语义与 `timed_out`
-- [ ] `uart_rs485_config` 三态 capability 与回滚路径
-- [ ] `uart_at_presets` list/get/register；`uart_at_run` 的 OK / ERROR / `+CME ERROR: 3` / 超时 / 重试耗尽 5 种结果
+- [ ] `uart_send` 纯写返回 `tx_seq`；`uart_log` 的 `pattern` / `since_seq` / `no_echo` / `context` / `follow_s`
+- [ ] 采集旁路 `raw` + `jsonl` 落盘、轮转与降级计数（`TestCaptureFiles`）
+- [ ] `uart_config` 合并后的 RS485 三态 capability 与回滚路径
+- [ ] `uart_at_run` 的 OK / ERROR / `+CME ERROR: 3` / 超时 / 重试耗尽 5 种结果（按 seq 增量读，不清缓冲）
 - [ ] 26 个错误码渲染为五段文本且 `isError=true`
+
+### W3.1 双工与精简契约（v2.0）
+
+- [ ] `tools/list` 恰好 10 个工具；`uart_send` schema 不含 `wait_ms` / `wait_mode` / `until`
+- [ ] `uart_log` schema 含 `since_seq` / `pattern` / `follow_s` / `no_echo` / `context` / `tail` / `dir`
+- [ ] 跨 32B 分片关键词合并成行后可命中；只读查询不消费日志；`no_echo` 排除命令行回显
+- [ ] `tail -F <capture_raw>` 与 `uart_log` 同时读同一会话互不干扰
 
 ### W4 投放与打包
 
@@ -633,6 +637,8 @@ UTF-8 无 BOM、纯 LF、首行精确 `#!/usr/bin/env bash`、第二行注释说
 - [ ] `dist/` 三个包内均含对应 `uart_mcp`
 
 ### W5 真机验收（可选，需硬件）
+
+> 以下 W5 记录为 **v1.0 契约下的历史真机验收**，`uart_read` / `uart_at_presets` / `uart_rs485_config` 在 v2.0 已删除或合并；参数与硬件事实（COM13、1500000 8N1、CH340、FriendlyWrt）仍然有效。
 
 #### 已完成：COM13 只读冒烟（2026-11-16）
 

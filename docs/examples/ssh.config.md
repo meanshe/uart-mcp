@@ -1,7 +1,7 @@
-# uart-mcp 工具使用指南
+# uart-mcp 工具使用指南（双工模型 v2.0）
 
 > **定位**：讲 `uart_*` 工具怎么用。主线案例是「只有串口、目标机还没有 SSH 时，开通 SSH 访问」，其交互配方适用于任意串口 shell 运维任务。
-> **契约来源**：[`../spec.md`](../spec.md) §6（13 个工具的入参 / 返回 / 错误码）是唯一事实来源，本文不重复契约全文。
+> **契约来源**：[`../spec.md`](../spec.md) §5 / §6（10 个工具的入参 / 返回 / 错误码）是唯一事实来源，本文不重复契约全文。
 > **真机基线**：COM13（USB-SERIAL CH340）/ `1500000 8 N 1 none rs232` / FriendlyWrt（OpenWrt 25.12.4, aarch64）。文中参数与结论均在该板实测通过。
 > **本文不自动执行任何操作**，也不含任何凭据。
 
@@ -22,99 +22,99 @@
 | 要点 | 原因 |
 |---|---|
 | `command` 用实体二进制，不用 `tools/mcp/bin/win-amd64/` 软链 | 避免 Windows 宿主对 symlink 的解析差异；Linux 宿主换 `bin/linux-amd64/uart_mcp` 并去掉 `.exe` |
-| `--config` 用绝对路径 | MCP 子进程工作目录不固定；相对 `./config/uart-mcp.conf` 落空会**静默回退内置默认值**（AT 预设从 3 个变 0 个） |
-| 日志级别放 `env` / `--log-level` | 日志只走 stderr，stdout 全部留给 JSON-RPC；排障时改 `debug` |
+| `--config` 用绝对路径 | MCP 子进程工作目录不固定；相对路径落空会**静默回退内置默认值**（配置段预设从 3 个变 0 个） |
+| 日志级别放 `env` / `--log-level` | 服务端运行日志只走 stderr，stdout 全部留给 JSON-RPC |
 
 新配置**不会自动激活**：在连接器管理页右上角的自定义连接器入口点「信任」启用，必要时重开会话。启用后工具清单出现 `mcp__uart-mcp__*`，此后所有串口动作由 WorkBuddy 直接 `tools/call` 发起，**不要写脚本驱动 stdio，也不要借 `ssh-mcp` 等别的通道**。
 
+### 1.1 采集落盘（自动，无需额外工具）
+
+`uart_open` 即开始实时采集，返回 `capture_raw` / `capture_jsonl`：
+
+| 文件 | 内容 | 用途 |
+|---|---|---|
+| `~/.uart-mcp/capture/s1-COM13.raw` | 纯原始字节流 | `tail -F` 实时看 console，所见即终端 |
+| `~/.uart-mcp/capture/s1-COM13.jsonl` | 每行 `seq/t/dir/len/text` | `grep -nE` / `jq`，与 `uart_log` 同一份数据 |
+
+目录由 `UART_MCP_CAPTURE_DIR` 配置（默认家目录，**必须避开安装态**），权限 0700/0600；`CAPTURE_MAX_BYTES` 触发轮转后用 `tail -F`（跟文件名）而非 `tail -f`。长期观察请设 `UART_MCP_SESSION_TTL_S=0`，否则空闲回收会关掉会话、停止采集。
+
 ---
 
-## 2. 13 个工具怎么选
+## 2. 10 个工具怎么选（8 核心 + 2 可选）
 
 | 工具 | 作用 | 用在什么时候 |
 |---|---|---|
 | `uart_ports` | 枚举端口、VID/PID、`busy` | 每次任务第一步 |
-| `uart_open` | 打开串口、建立 `session` | 建会话；返回里 `settings` 要回读核对 |
-| `uart_send` | text / hex 发送，可等待响应 | 发命令、唤醒、送凭据 |
-| `uart_read` | 取走并清空接收缓冲 | 收输出；**一条命令要多次读** |
-| `uart_log` | 查历史接收记录（只读、不清空） | 输出疑似丢失时 `grep` 兜底 |
-| `uart_sessions` | 列出会话与统计 | 确认会话存活、排查残留 |
-| `uart_close` | 关闭会话（支持 `all`） | 任务收尾；返回 `bytes_rx` / `bytes_tx` |
-| `uart_config` | 运行中改串口参数 | **慎用在 console 会话**：改参会 drain 缓冲，可能丢掉未读的输出；空参调用才是纯查询 |
-| `uart_control` | DTR / RTS 的 set / reset / pulse / get | console 场景只用 `action=get`，不要动控制线 |
-| `uart_devices` | 端口别名登记 | 固定设备名时简化 `port` |
-| `uart_rs485_config` | RS232/RS485 模式与方向控制 | 仅 RS485 链路；改前须看 spec §9.3 / §9.4 |
-| `uart_at_presets` / `uart_at_run` | AT 指令预设、同步匹配与重试 | **AT 模组专用，不是 shell**；`uart_at_run` 超时/重试耗尽是正常结果而非异常 |
+| `uart_open` | 建立 `session` 并自动开始采集 | 建会话；回读 `settings` 与 `capture_raw` |
+| `uart_send` | **纯写** text / hex，返回 `tx_seq` | 发命令、唤醒、送凭据；不等响应 |
+| `uart_log` | 查追加日志（唯一读入口） | 所有「看输出」场景；正则 / seq 增量 / 长轮询 |
+| `uart_sessions` | 列出会话、统计与 `capture_*` 状态 | 确认采集正常、排查残留会话 |
+| `uart_close` | 关闭会话（支持 `all`） | 任务收尾；**日志文件保留** |
+| `uart_config` | 查/改串口与 RS485 参数 | 空参纯查询；带参改参会重下发 DCB，慎用在 console |
+| `uart_control` | DTR / RTS set / reset / pulse / get | console 场景只用 `action=get` |
+| `uart_devices`（可选） | 端口别名登记 | 固定设备名时简化 `port` |
+| `uart_at_run`（可选） | AT 指令同步匹配与重试 | **AT 模组专用，不是 shell**；超时/重试耗尽是正常结果 |
 
-console 类任务只需前 7 个。RS485、控制线、AT 三组不要因为「工具存在」就去调用。
+`uart_read` / `uart_at_presets` / `uart_rs485_config` 已删除或合并；不要因为旧配方里出现过就去调用。
 
 ---
 
-## 3. 核心配方：在 console 上跑一条命令并拿全输出
+## 3. 双工配方：发命令与读日志互不阻塞
+
+**模型**：`uart_send` 只写不读，返回 `tx_seq`；`uart_log` 只读不消费，用 `since_seq` 反复增量读。人侧 `tail -F` 与 agent 侧 `uart_log` 读同一份落盘数据，互不干扰。
 
 ### 3.1 建会话与登录
 
 1. `uart_ports({"include_busy": false})` — 确认端口存在且 `busy=false`。
-2. `uart_open` — 参数必须显式给全，别依赖默认 115200：
+2. `uart_open` — 参数显式给全，别依赖默认 115200：
 
 ```json
 {
-  "port": "COM13",
-  "baudrate": 1500000,
-  "bytesize": 8,
-  "parity": "N",
-  "stopbits": 1,
-  "flow_control": "none",
-  "mode": "rs232",
-  "timeout_s": 1
+  "port": "COM13", "baudrate": 1500000, "bytesize": 8,
+  "parity": "N", "stopbits": 1, "flow_control": "none",
+  "mode": "rs232", "timeout_s": 1
 }
 ```
 
-3. `uart_send({"session":"$SID","hex":"0d","wait_ms":0})` — **唤醒 getty**。`uart_open` 会清空接收缓冲，getty 不会主动重发 `login:`。
-4. `uart_read` × 2~4 拼接，按初态分支：见 `login:` → 发账户；见 `Password:` → 发 `{{SERIAL_PASSWORD}}`；见 `# ` / `root@` → 已在 shell，直接进任务。账户与口令都用 `{"text":"...","line_ending":"cr","wait_ms":0}`，实测 `root\r`（`726f6f740d`）才被 getty 接受。
+3. `uart_send({"session":"$SID","hex":"0d"})` — **唤醒 getty**（getty 不会主动重发 `login:`）。
+4. `uart_log({"session":"$SID","since_seq":1,"pattern":"login:|Password:|# ","follow_s":3})` — 等到提示符；按初态分支：见 `login:` → 发账户；见 `Password:` → 发 `{{SERIAL_PASSWORD}}`；见 `# ` / `root@` → 已在 shell。账户与口令用 `{"text":"...","line_ending":"cr"}`，实测 `root\r`（`726f6f740d`）才被 getty 接受。
 
-> 认证失败只试一次，不枚举账户口令（PAM 锁定风险）。口令只在本轮对话取用，不写入报告、日志、结果文件，工具返回的 `sent_hex` 同样按敏感值处理。
+> 认证失败只试一次，不枚举账户口令（PAM 锁定风险）。口令只在本轮对话取用，不写入报告、日志、结果文件；`sent_hex` 与落盘日志同样按敏感值处理。
 
-### 3.2 一条命令 = 排空 → 发送 → 收敛 → 判定
-
-| 步 | 工具调用 | 要点 |
-|---|---|---|
-| ① 排空 | `uart_read({"session":"$SID","duration_s":0,"clear":true})` × 2 | 清掉上一条命令仍在路上的分片，避免输出错位 |
-| ② 发送 | `uart_send`，模板见下 | `wait_ms=0` 必须**显式**传 0；`line_ending="cr"` |
-| ③ 收敛 | 循环 `uart_read({"session":"$SID","duration_s":0.3})`，按序拼接 `text` | 命中 `__END__RC=\d+` 后继续读到连续 2 次空读，取走尾部 ANSI 与提示符；`max_reads=80` 仍不收敛就报「输出未收敛」并停 |
-| ④ 判定 | 剥离 `\x1b[...` 序列 → 正则取 RC 与正文 | RC≠0 视为「命令模板与该固件不兼容」，停下来按板卡实际能力调整，不要照抄 |
-
-发送模板（`<CMD>` 换成板端单行命令）：
+### 3.2 一条命令 = 发送 → 等完成 → 取全量
 
 ```json
-{
-  "session": "$SID",
-  "text": "<CMD>; echo \"__EN\"\"D__RC=$?\"",
-  "line_ending": "cr",
-  "wait_ms": 0
-}
+{"session":"$SID","text":"<CMD>; echo \"__EN\"\"D__RC=$?\"","line_ending":"cr"}
 ```
 
-板端实际收到的文本形如 `uname -a; echo "__EN""D__RC=$?"`。**marker 必须拆开写**：终端会回显整条命令行，若写成 `echo "__END__RC=$?"`，回显里的字面串会被误当成结束标记，第一次 read 就骗停，后续每条命令读到的都是上一条输出。同一类问题还包括「从输出判断规则是否已存在」——裸字符串 `in` 判定必然被回显骗过，要拆命令行（`'Allow-SSH''LAN'`）并用配置行正则 `firewall\.@rule\[\d+\]\.name='...'` 判定。
+`uart_send` 返回 `tx_seq=N`。随后两步：
 
-长输出命令（`uci show firewall` 约 4 KB、按 32 B 分 100+ 片）先用 `grep` / `head` 收窄，否则会耗尽 read 次数、尾部残留污染下一条命令。
+```json
+{"session":"$SID","since_seq":N+1,"pattern":"__END__RC=\\d+","follow_s":3,"no_echo":true}
+{"session":"$SID","since_seq":N+1,"limit":200,"no_echo":true}
+```
 
-### 3.3 为什么是这些参数（真机经验，踩过的坑都在这里）
+第一步 `follow_s` 长轮询**等到哨兵行出现或超时**（`timed_out=true` 不是错误）；第二步取这之后的全部新行，按序拼接 `lines[].text`，剥 ANSI 后正则取 RC 与正文。RC≠0 视为「命令模板与该固件不兼容」，停下来按板卡实际能力调整。
+
+**为什么还要拆 marker**：终端会回显整条命令行，写成 `echo "__END__RC=$?"` 时回显里的字面串会被误当结束标记。`no_echo` 用已登记的 TX 行文本排除回显，配合配置行正则（如 `firewall\.@rule\[\d+\]\.name='...'`）做存在性判定，别用裸字符串 `in`。
+
+长输出命令（`uci show firewall` 约 4 KB、按 32 B 分 100+ 片）先用 `grep` / `head` 收窄，或提高 `limit`；服务侧已按行合并分片，不会再出现跨片漏命中。
+
+### 3.3 参数经验（真机踩过的坑）
 
 | 经验 | 依据 |
 |---|---|
-| `uart_read.duration_s` 是「等首字节的最长时间」，**不是采集窗口** | `WaitBytes` 收到任意字节就取走当前缓冲立即返回；实测 `uname -a` 首轮只拿到 19 B 回显，132 B 输出落在下一次 read |
-| `uart_send` 一律 `wait_ms=0` | `wait_mode=any` 收到首字节即成帧，会截断交互输出；响应全部交给 `uart_read` |
-| 登录后 banner 分片到达（实测 1231 B / 32 B 一块） | 固定次数 read 会截断在 `root@...#` 之前 → 用「命中哨兵 + 连续空读」收敛，别数次数 |
+| `since_seq = tx_seq + 1` 是唯一游标 | 追加日志只读不消费，可重复查、可分段读；不需要 `clear` / 排空 |
+| `follow_s` 是等匹配行的长轮询，不是固定 sleep | 无匹配行时服务端等到新行或超时；上限受 `MAX_READ_S` 钳位 |
+| `no_echo` 排除命令行回显 | 终端回显整条命令行，裸字符串包含判定必被欺骗 |
 | 输出带 ANSI（`\x1b[?2004h` 括号粘贴模式） | 拼接后先剥离转义再判提示符 |
-| `uart_log(grep=...)` 只读不清空 | 输出疑似丢失时查历史记录兜底，不要靠重发命令 |
-| 快照要收窄、命令前要排空 | 4 KB 输出 + `max_reads=30` 曾导致 `nft` 命令读到上一条 `firewall.docker` 残留 |
-| 存在性判定用正则，别用连续串 | nft 实际规则是 `tcp dport 22 counter packets 0 bytes 0 accept`，`grep -c 'tcp dport 22 accept'` 返回 0 |
+| `capture_dropped` / `capture_error` 要回读 | 队列满或落盘失败会降级为内存日志并告警，不静默假装成功 |
+| `tail -F` 与 `uart_log` 可并行 | 采集旁路不阻塞读线程，发送与查询共享同一单调 seq |
 | stdout 必须纯净 | stdio 模式 stdout 被 JSON-RPC 独占；发现非协议文本当作传输故障 |
 
 ### 3.4 收尾
 
-`exit` 登出 → `uart_close({"session":"$SID"})` → 核对返回里的收发统计。进程退出时服务也会自动关闭会话并恢复 RTS / RS485 状态，但显式关闭便于留痕。
+`exit` 登出 → `uart_close({"session":"$SID"})` → 核对返回里的收发统计。会话关闭只排空采集队列并 flush 残留半行，**日志文件保留**供事后 grep。
 
 ---
 
@@ -122,16 +122,16 @@ console 类任务只需前 7 个。RS485、控制线、AT 三组不要因为「�
 
 ### 4.1 流程
 
-`建会话 → 检查（系统 / SSH 服务 / 接口 / 防火墙）→ 条件分支 → 最小改动 → 回读 → 跨主机验收 → 回滚预案`。**每一步先给检查结论再决定是否写**，不是照着命令表硬跑。任何写操作前留 before 快照，写后回读 after 并给出差异。
+`建会话 → 检查（系统 / SSH 服务 / 接口 / 防火墙）→ 条件分支 → 最小改动 → 回读 → 跨主机验收 → 回滚预案`。每一步先给检查结论再决定是否写；任何写操作前留 before 快照，写后回读 after 并给出差异。
 
 ### 4.2 检查命令与判据（只读）
 
 | 阶段 | 命令（均按 §3.2 模板发送） | 判据 |
 |---|---|---|
 | 系统 | `uname -a`、`cat /etc/openwrt_release`、`cat /etc/os-release`、`command -v uci; command -v apk; command -v opkg` | 多证据判定 OpenWrt 衍生版；证据不足即停。OpenWrt 25.12 起 `opkg` 被 `apk` 取代，两者都要探测 |
-| SSH 服务 | `ps w \| grep -E '[d]ropbear\|[s]shd'`、`netstat -tlnp \| grep ':22 ' \|\| ss -ltnp \| grep ':22 '`、`uci show dropbear` | 先探测实现（OpenWrt 默认 **dropbear**，不是 `sshd`），再确认「进程存在 **且** 22 监听」。两项都满足才跳过启用 |
-| 接口 | `ip -4 addr show`、`uci show network.lan`、`uci show network \| grep -E 'device\|proto\|ipaddr'` | LAN 实际以 `network.lan.device` 为准，**不能按字面把 `eth0` 当 LAN**；`NO-CARRIER` / DOWN 属停止条件 |
-| 防火墙 | `uci show firewall \| grep -E 'zone\|input\|name'`、`nft list chain inet fw4 input_<zone>` | 按**目标接口所属 zone** 的 `input` 判定，不看 `defaults`；`iptables -S` 看不到 fw4 的 nftables 规则。`uci show firewall.@zone` 在实测固件报 `Invalid argument`，用全量 grep |
+| SSH 服务 | `ps w \| grep -E '[d]ropbear\|[s]shd'`、`netstat -tlnp \| grep ':22 ' \|\| ss -ltnp \| grep ':22 '`、`uci show dropbear` | 先探测实现（OpenWrt 默认 **dropbear**，不是 `sshd`），再确认「进程存在 **且** 22 监听」 |
+| 接口 | `ip -4 addr show`、`uci show network.lan`、`uci show network \| grep -E 'device\|proto\|ipaddr'` | LAN 实际以 `network.lan.device` 为准，**不能按字面把 `eth0` 当 LAN** |
+| 防火墙 | `uci show firewall \| grep -E 'zone\|input\|name'`、`nft list chain inet fw4 input_<zone>` | 按**目标接口所属 zone** 的 `input` 判定，不看 `defaults`；`iptables -S` 看不到 fw4 的 nftables 规则 |
 
 未运行时才做 `/etc/init.d/dropbear enable` + `start`（两者都要，否则重启失效）；已运行时 `changed[]` 应为空。
 
@@ -178,13 +178,13 @@ nft list chain inet fw4 input_wan | grep 'Allow-SSH-LAN172'   # 应无输出
 ## 5. 铁律
 
 1. 唯一通道是串口；SSH 建起来之前禁止假设 `ssh` / `scp` 或到目标机的网络连接。
-2. 凭据不落盘、不回显、不进报告；认证失败只试一次。
+2. 凭据不落盘、不回显、不进报告；认证失败只试一次。落盘日志含 console 原始流，按敏感数据处理。
 3. 检查 → 分支 → 最小改动 → 回读；能不动配置就不动，写前说明「改什么 / 影响什么 / 怎么回滚」。
 4. 放行限定 `tcp/22` + 具体源网段；不改 zone `input`、不改全局 `defaults`、不关防火墙、不暴露公网。
 5. 改 root 口令、装包、设静态 IP、reboot、firstboot、刷机，以及需要动 WAN / 全局防火墙才能放行的情形，均属**停止并请示**；只有用户显式授权才解除。
 6. 禁止交互式命令（`vi` / `passwd` / 多行 `cat >` / `top`）；用 `uci`、单行 `echo`、非交互命令替代。
-7. 同一命令连续 2 次超时或输出未收敛、权限错误、只读文件系统 → 立即停止并报告原因。
-8. 跨主机验收由另一台同网段主机执行；串口侧不能自证，报告里据实写 `pass` / `fail` / `pending`，不得把已知失败标成通过。
+7. 同一命令连续 2 次 `timed_out` 或输出未收敛、权限错误、只读文件系统 → 立即停止并报告原因。
+8. 跨主机验收由另一台同网段主机执行；串口侧不能自证，报告里据实写 `pass` / `fail` / `pending`。
 
 ---
 
@@ -192,15 +192,16 @@ nft list chain inet fw4 input_wan | grep 'Allow-SSH-LAN172'   # 应无输出
 
 | 症状 | 处理 |
 |---|---|
-| 打开后乱码 / 无输出 | 核对 `settings` 回显的波特率，1500000 必须显式传；Windows 驱动静默降速会打 `baudrate_mismatch` 警告 |
-| 收不到 `login:` | `uart_open` 清空了缓冲 → 发 `hex="0d"` 唤醒 |
-| 只拿到半句、输出分两次到 | 多次 `uart_read` 拼接；`duration_s` 是等首字节，不是采集窗口 |
-| 命令 A 读到命令 B 的内容 | 命令前 `clear=true` 连续空读排空；长快照用 `grep` + `head` 收窄、`max_reads` 提到 80 |
-| 幂等判定误判「规则已存在」 | 命令行拆 marker + 用配置行正则，别用裸 `in`；与哨兵拆分同源 |
-| 输出疑似丢失 | `uart_log(grep=...)` 只读兜底，不要重发命令 |
+| 打开后乱码 / 无输出 | 回读 `settings` 的波特率，1500000 必须显式传；驱动静默降速会打 `baudrate_mismatch` 警告 |
+| 收不到 `login:` | 发 `hex="0d"` 唤醒；再用 `uart_log(pattern="login:", follow_s=3)` 等 |
+| 只拿到半句 | 提高 `limit`，或用 `since_seq = last_seq+1` 再取一次；服务侧已行化，不需手动拼接分片 |
+| 命令 A 读到命令 B 的内容 | 每条命令用独立的 `since_seq` 起点；长快照用 `grep` + `head` 收窄 |
+| 幂等判定误判「规则已存在」 | `no_echo=true` + 配置行正则，别用裸字符串包含 |
+| 输出疑似丢失 | `uart_log(pattern=..., tail=..., context=...)` 只读兜底，或 `grep` 落盘 jsonl；不要重发命令 |
+| `capture_error` 非空 | 查目录权限 / 磁盘；`capture_dropped` 增长说明队列满，调大 `CAPTURE_QUEUE_SIZE` |
+| `follow_s` 总超时 | 检查 `pattern` 是否与提示符/哨兵一致，或板卡确实静默 |
 | `Connection refused`（TCP RST） | 按目标接口查 zone → `nft list chain inet fw4 input_<zone>` → 看 `reject ... with tcp reset`；勿用 `iptables -S` 下结论 |
-| `Connection timed out` | 方向不同：查 DROP 规则、路由、物理链路 |
-| 疑似改参后输出异常 | `uart_config` 改参会 drain 缓冲；空参才是纯查询（`changed=false`） |
+| 疑似改参后输出异常 | `uart_config` 带参会重下发 DCB；空参才是纯查询（`changed=false`） |
 
 ---
 

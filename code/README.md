@@ -14,10 +14,10 @@ ARM 板端串口调试的 MCP 服务。Go 实现，`CGO_ENABLED=0` 单文件静�
 | 设备枚举 | `uart_ports`，含 VID/PID、描述、占用状态 |
 | 打开/关闭 | `uart_open` 返回 `session`，`uart_close` 显式释放 |
 | 参数配置 | 端口、波特率、数据位、停止位、校验、流控；打开时指定或运行中修改 |
-| 原始收发 | `uart_send` / `uart_read`，text 与 hex 两种模式 |
-| 帧等待 | any / line / until 三种模式 |
+| 原始收发 | `uart_send` 纯写（text / hex）+ `uart_log` 按 seq 增量读 |
+| 实时采集 | `uart_open` 自动落盘 `*.raw`（`tail -F`）与 `*.jsonl`（grep）；双工，发送与查询互不阻塞 |
 | RS232 / RS485 | 双模式；RS485 半双工方向自动控制（Linux 内核 ioctl / Windows RTS 降级） |
-| AT 指令 | 模板预设、响应正则匹配、超时与重试、`+CME ERROR` 错误码提取、命名捕获 |
+| AT 指令 | 配置段预设、响应正则匹配、超时与重试、`+CME ERROR` 错误码提取、命名捕获 |
 | 辅助 | `uart_sessions` / `uart_config` / `uart_log` / `uart_control` / `uart_devices` |
 
 ## 2. 快速开始
@@ -54,7 +54,7 @@ make build            # 或 ./build.sh（会跑门禁并出 6 份 + 投放）
 
 子命令：`version`（`--short`）、`token`（`--show`）、`serve`。根命令不带子命令时默认 `serve`。
 
-## 4. MCP 工具（13 个）
+## 4. MCP 工具（10 个：8 核心 + 2 可选扩展）
 
 | 工具 | 用途 | 关键参数 |
 |---|---|---|
@@ -62,15 +62,14 @@ make build            # 或 ./build.sh（会跑门禁并出 6 份 + 投放）
 | `uart_open` | 打开串口建会话 | `port`（必填）、波特率/数据位/校验/停止位/流控/`mode`/`timeout_s` |
 | `uart_close` | 关闭会话 | `session`、`all` |
 | `uart_sessions` | 列出会话 | `include_closed`、`limit` |
-| `uart_config` | 查询/修改参数 | `session`（必填）+ 各参数（0/空表示不改） |
-| `uart_send` | 发送数据 | `session`、`text`/`hex`、`line_ending`、`wait_ms`、`wait_mode`、`until` |
-| `uart_read` | 读取数据 | `session`、`duration_s`、`mode`、`encoding`、`errors`、`clear`、`save` |
+| `uart_config` | 查询/修改参数（含 RS485） | `session`（必填）+ 各参数（0/空表示不改） |
+| `uart_send` | 发送数据（纯写不等待） | `session`、`text`/`hex`、`line_ending`；返回 `tx_seq` |
 | `uart_control` | DTR/RTS 控制 | `session`、`line`、`action`、`value`、`duration_ms` |
-| `uart_log` | 查询接收记录 | `session`、`since_s`/`until_s`/`from_seq`/`count`/`grep` |
-| `uart_devices` | 端口别名登记 | `action=list/write`、`entries` |
-| `uart_rs485_config` | RS232/RS485 模式 | `session`、`mode`、`rts_active_high`、`delay_*_ms`、`auto_direction` |
-| `uart_at_presets` | AT 预设管理 | `action=list/get/register`、`name`、`preset` |
-| `uart_at_run` | 执行 AT 指令 | `session`、`preset`/`cmd`、`expect`、`error_re`、`captures`、`timeout_ms`、`retries` |
+| `uart_log` | 查询追加日志（唯一读入口） | `session`、`since_seq`、`pattern`、`follow_s`、`tail`、`context`、`no_echo`、`dir` |
+| `uart_devices` | 端口别名登记（可选） | `action=list/write`、`entries` |
+| `uart_at_run` | 执行 AT 指令（可选） | `session`、`preset`/`cmd`、`expect`、`error_re`、`captures`、`timeout_ms`、`retries` |
+
+**双工用法**：`uart_send` 返回 `tx_seq` → `uart_log {since_seq: tx_seq+1, pattern, follow_s}` 读输出；人侧 `tail -F <capture_raw>` 并行观察，互不干扰。
 
 **每个工具的完整入参类型、默认值、枚举、返回字段与边界行为见 [`../docs/spec.md` §6](../docs/spec.md)。**
 
@@ -125,10 +124,10 @@ make build && make check && make race
 
 | 层 | 位置 | 覆盖 |
 |---|---|---|
-| 单元 | `internal/uart/uart_test.go` | hex 编解码、行尾、三种帧模式、环形缓冲、参数校验 |
+| 单元 | `internal/uart/uart_test.go` | hex 编解码、行尾、行化 / seq 游标 / no_echo、采集落盘、参数校验 |
 | 单元 | `internal/at/at_test.go` | mock 后端的 OK / ERROR / `+CME ERROR: 3` / 超时 / 重试 / 捕获 / 预设 |
 | 单元 | `internal/mcperrors/errors_test.go` | 26 码唯一性、五段渲染、截断 |
-| 端到端 | `tests/integration_test.go` | SDK InMemoryTransport：13 工具注册、成功/错误边界、负载校验、日志级别 |
+| 端到端 | `tests/integration_test.go` | SDK InMemoryTransport：10 工具注册、双工契约断言、成功/错误边界、负载校验、日志级别 |
 
 全部自检**不依赖真实串口硬件**。
 
