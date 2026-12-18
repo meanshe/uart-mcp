@@ -23,7 +23,7 @@ var ServerVersion = version.Version
 // StdioTransport 是 SDK 的 stdio 传输，供 CLI 装配时引用。
 type StdioTransport = sdk.StdioTransport
 
-// New 装配 MCP Server：注册 13 个工具并设置统一错误边界。
+// New 装配 MCP Server：注册 10 个工具（8 核心 + 2 可选扩展）并设置统一错误边界。
 func New(rt *tools.Runtime) (*sdk.Server, error) {
 	srv := sdk.NewServer(&sdk.Implementation{
 		Name: ServerName, Version: ServerVersion,
@@ -34,7 +34,7 @@ func New(rt *tools.Runtime) (*sdk.Server, error) {
 		tools.PortsHandler, contracts.PortsInput{}, contracts.PortsOutput{})
 
 	register(srv, rt, "uart_open",
-		"打开一个串口并建立会话。可用物理端口名（如 COM3 / /dev/ttyUSB0）或登记别名；返回 session 供后续工具使用。",
+		"打开一个串口并建立会话，同时自动开始实时采集落盘。可用物理端口名或登记别名；返回 session 与 capture_raw / capture_jsonl 路径。",
 		tools.OpenHandler, contracts.OpenInput{}, contracts.OpenOutput{})
 
 	register(srv, rt, "uart_close",
@@ -46,36 +46,24 @@ func New(rt *tools.Runtime) (*sdk.Server, error) {
 		tools.SessionsHandler, contracts.SessionsInput{}, contracts.SessionsOutput{})
 
 	register(srv, rt, "uart_config",
-		"查询或运行中修改串口参数（波特率/数据位/停止位/校验/流控/电气模式）。修改前 drain 缓冲，失败自动回滚到原参数。",
+		"查询或运行中修改串口参数（波特率/数据位/停止位/校验/流控/电气模式）与 RS485 方向控制参数。空参是纯查询，失败自动回滚到原参数。",
 		tools.ConfigHandler, contracts.ConfigInput{}, contracts.ConfigOutput{})
 
 	register(srv, rt, "uart_send",
-		"向串口发送数据（文本 / 十六进制），可按 any/line/until 等待响应。无响应 timed_out=true 不是错误。",
+		"向串口发送数据（文本 / 十六进制），纯写不等待响应；返回 tx_seq 作为日志游标，用 uart_log 读输出。",
 		tools.SendHandler, contracts.SendInput{}, contracts.SendOutput{})
-
-	register(srv, rt, "uart_read",
-		"读取串口数据（取走并清空缓冲）。可等待指定时长，支持 text/hex 输出。无数据不是错误。",
-		tools.ReadHandler, contracts.ReadInput{}, contracts.ReadOutput{})
 
 	register(srv, rt, "uart_control",
 		"控制 DTR / RTS：查询、置位、复位、翻转、脉冲（用于复位目标板或进 bootloader）。",
 		tools.ControlHandler, contracts.ControlInput{}, contracts.ControlOutput{})
 
 	register(srv, rt, "uart_log",
-		"查询接收记录（只读，不清空缓冲）。支持时间窗、序号、条数上限与 grep 过滤。",
+		"查询串口追加日志：RE2 正则过滤、since_seq 增量读、tail/context/正则反选、no_echo 排除命令回显、follow_s 长轮询等新行；只读不消费。返回可用于 tail -F 的落盘路径。",
 		tools.LogHandler, contracts.LogInput{}, contracts.LogOutput{})
 
 	register(srv, rt, "uart_devices",
 		"端口登记：列出别名登记项，或原子覆盖写入登记文件（别名 → 物理端口 + 默认参数）。",
 		tools.DevicesHandler, contracts.DevicesInput{}, contracts.DevicesOutput{})
-
-	register(srv, rt, "uart_rs485_config",
-		"查询或设置 RS232/RS485 电气模式与半双工方向自动控制参数。Linux 用内核 TIOCSRS485，Windows 降级为用户态 RTS 翻转；失败自动回滚到 RS232。",
-		tools.RS485Handler, contracts.RS485Input{}, contracts.RS485Output{})
-
-	register(srv, rt, "uart_at_presets",
-		"AT 指令模板/预设管理：list / get / register。register 仅进程内有效，不写盘。",
-		tools.ATPresetsHandler, contracts.ATPresetsInput{}, contracts.ATPresetsOutput{})
 
 	register(srv, rt, "uart_at_run",
 		"同步执行 AT 指令：发送 → 等待匹配 → 重试 → 解析。超时与重试耗尽是正常结果（isError=false），返回 error_code、captures、attempts 等。",

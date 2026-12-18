@@ -33,9 +33,14 @@ type Runtime struct {
 // NewRuntime 装配业务层。
 func NewRuntime(cfg *config.Config) *Runtime {
 	store := uart.NewStore(uart.StoreConfig{
-		MaxSessions: cfg.MaxSessions, BufferBytes: cfg.BufferBytes,
+		MaxSessions: cfg.MaxSessions, MaxLogLines: cfg.MaxLogLines,
 		SessionTTLS: cfg.SessionTTLS, ReaperInterval: cfg.ReaperInterval,
 		HistorySize: cfg.HistorySize,
+		Capture: uart.CaptureConfig{
+			Enabled: cfg.CaptureEnabled, Dir: cfg.CaptureDir,
+			MaxBytes: cfg.CaptureMaxBytes, Retention: cfg.CaptureRetention,
+			QueueSize: cfg.CaptureQueueSize,
+		},
 		RS485: uart.RS485Config{
 			Enabled: cfg.Mode == "rs485", AutoDirection: true,
 			RTSActiveHigh: cfg.RS485RTSActiveHi,

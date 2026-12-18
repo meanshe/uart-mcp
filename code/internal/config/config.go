@@ -29,7 +29,7 @@ type Config struct {
 	DefaultWaitMS  int
 	MaxReadS       float64
 	MaxWaitMS      int
-	BufferBytes    int
+	MaxLogLines    int
 	MaxSessions    int
 	SessionTTLS    int
 	ReaperInterval int
@@ -44,6 +44,12 @@ type Config struct {
 	ATDefaultRetries   int
 	ATRetryIntervalMS  int
 	ATPresetFile       string
+
+	CaptureEnabled   bool
+	CaptureDir       string
+	CaptureMaxBytes  int64
+	CaptureRetention int
+	CaptureQueueSize int
 
 	PortsFile   string
 	LogLevel    string
@@ -66,7 +72,7 @@ const (
 	defWaitMS      = 1000
 	defMaxReadS    = 60.0
 	defMaxWaitMS   = 30000
-	defBufferBytes = 65536
+	defMaxLogLines = 4096
 	defMaxSessions = 16
 	defSessionTTL  = 900
 	defReaper      = 15
@@ -79,6 +85,11 @@ const (
 	defMaxLogFrame = 512
 	defMCPBind     = "127.0.0.1"
 	defMCPPort     = 8767
+
+	defCaptureEnabled   = true
+	defCaptureMaxBytes  = 64 * 1024 * 1024
+	defCaptureRetention = 3
+	defCaptureQueueSize = 1024
 )
 
 const envPrefix = "UART_MCP_"
@@ -89,8 +100,10 @@ func defaults() *Config {
 		DefaultStop: defStop, FlowControl: defFlow,
 		ReadTimeoutS: defReadTimeout, DefaultWaitMS: defWaitMS,
 		MaxReadS: defMaxReadS, MaxWaitMS: defMaxWaitMS,
-		BufferBytes: defBufferBytes, MaxSessions: defMaxSessions,
+		MaxLogLines: defMaxLogLines, MaxSessions: defMaxSessions,
 		SessionTTLS: defSessionTTL, ReaperInterval: defReaper, HistorySize: defHistory,
+		CaptureEnabled: defCaptureEnabled, CaptureMaxBytes: defCaptureMaxBytes,
+		CaptureRetention: defCaptureRetention, CaptureQueueSize: defCaptureQueueSize,
 		Mode: defMode, RS485RTSActiveHi: true,
 		ATDefaultTimeoutMS: defATTimeoutMS, ATDefaultRetries: defATRetries,
 		ATRetryIntervalMS: defATRetryMS,
@@ -177,7 +190,9 @@ func Load(path string) (*Config, error) {
 	str("LOG_DIR", &c.LogDir)
 	str("MCP_BIND", &c.MCPBind)
 	str("TOKEN_FILE", &c.TokenFile)
+	str("CAPTURE_DIR", &c.CaptureDir)
 	boolean("RS485_RTS_ACTIVE_HIGH", &c.RS485RTSActiveHi)
+	boolean("CAPTURE_ENABLED", &c.CaptureEnabled)
 
 	for _, item := range []struct {
 		key string
@@ -187,7 +202,7 @@ func Load(path string) (*Config, error) {
 		{"DEFAULT_BYTESIZE", &c.DefaultBytesz},
 		{"DEFAULT_WAIT_MS", &c.DefaultWaitMS},
 		{"MAX_WAIT_MS", &c.MaxWaitMS},
-		{"BUFFER_BYTES", &c.BufferBytes},
+		{"MAX_LOG_LINES", &c.MaxLogLines},
 		{"MAX_SESSIONS", &c.MaxSessions},
 		{"SESSION_TTL_S", &c.SessionTTLS},
 		{"REAPER_INTERVAL_S", &c.ReaperInterval},
@@ -199,6 +214,8 @@ func Load(path string) (*Config, error) {
 		{"AT_RETRY_INTERVAL_MS", &c.ATRetryIntervalMS},
 		{"MAX_LOG_FRAME_BYTES", &c.MaxLogFrame},
 		{"MCP_PORT", &c.MCPPort},
+		{"CAPTURE_RETENTION", &c.CaptureRetention},
+		{"CAPTURE_QUEUE_SIZE", &c.CaptureQueueSize},
 	} {
 		if err := num(item.key, item.dst); err != nil {
 			return nil, err
@@ -215,6 +232,21 @@ func Load(path string) (*Config, error) {
 		if err := flt(item.key, item.dst); err != nil {
 			return nil, err
 		}
+	}
+	if v, ok := get("CAPTURE_MAX_BYTES"); ok {
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("配置 CAPTURE_MAX_BYTES=%q 不是合法整数: %w", v, err)
+		}
+		c.CaptureMaxBytes = n
+	}
+	if c.CaptureDir == "" {
+		// 默认落在家目录，绝不写进安装态（安装态禁止本地数据文件）。
+		if home, err := os.UserHomeDir(); err == nil {
+			c.CaptureDir = filepath.Join(home, ".uart-mcp", "capture")
+		}
+	} else {
+		c.CaptureDir = ExpandHome(c.CaptureDir)
 	}
 
 	// 预设：配置内 [at.preset.*] 段，再叠加独立预设文件（后者覆盖同名）。
@@ -376,8 +408,10 @@ func (c *Config) Redact() map[string]any {
 		"default_stopbits": c.DefaultStop, "flow_control": c.FlowControl,
 		"read_timeout_s": c.ReadTimeoutS, "default_wait_ms": c.DefaultWaitMS,
 		"max_read_s": c.MaxReadS, "max_wait_ms": c.MaxWaitMS,
-		"buffer_bytes": c.BufferBytes, "max_sessions": c.MaxSessions,
+		"max_log_lines": c.MaxLogLines, "max_sessions": c.MaxSessions,
 		"session_ttl_s": c.SessionTTLS, "reaper_interval_s": c.ReaperInterval,
+		"capture_enabled": c.CaptureEnabled, "capture_dir": c.CaptureDir,
+		"capture_max_bytes": c.CaptureMaxBytes, "capture_retention": c.CaptureRetention,
 		"mode": c.Mode, "rs485_rts_active_high": c.RS485RTSActiveHi,
 		"rs485_delay_before_ms": c.RS485DelayBefore, "rs485_delay_after_ms": c.RS485DelayAfter,
 		"at_default_timeout_ms": c.ATDefaultTimeoutMS, "at_default_retries": c.ATDefaultRetries,

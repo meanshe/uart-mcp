@@ -117,7 +117,7 @@ func (e *Engine) effective(in contracts.ATRunInput) (contracts.Preset, string, e
 		if !ok {
 			return p, "", mcperrors.New(mcperrors.CodePresetNotFound,
 				fmt.Sprintf("预设不存在：%s", in.Preset),
-				"用 uart_at_presets {action:\"list\"} 查看可用预设")
+				"检查配置文件 [at.preset.*] 段，或改用 cmd 直接给指令")
 		}
 		p, name = got, in.Preset
 	}
@@ -229,13 +229,14 @@ func (e *Engine) Run(ctx context.Context, sess *uart.Session, in contracts.ATRun
 		default:
 		}
 		res.Attempts = attempt
-		sess.Buf.Clear()
+		// 事务游标必须在发送前取：设备可能在写返回时就已把响应灌入日志。
+		since := sess.Log.LastSeq() + 1
 		if _, err := sess.Write(wire); err != nil {
 			return res, mcperrors.From(err).WithSession(sess.ID)
 		}
 		logx.Debug("at_tx", "session", sess.ID, "preset", presetName, "attempt", attempt, "bytes", len(wire))
 
-		raw, timedOut := collect(sess, time.Duration(p.TimeoutMS)*time.Millisecond, reExpect, reErr)
+		raw, timedOut := collect(sess, since, time.Duration(p.TimeoutMS)*time.Millisecond, reExpect, reErr)
 		res.Raw = string(raw)
 		if !timedOut {
 			if ec, et := extractError(string(raw), reErr); ec != "" || et != "" {
@@ -282,14 +283,22 @@ func (e *Engine) Run(ctx context.Context, sess *uart.Session, in contracts.ATRun
 	return res, nil
 }
 
-// collect 累积响应直到成功/错误规则命中或超时。
-func collect(sess *uart.Session, timeout time.Duration, reExpect, reErr *regexp.Regexp) ([]byte, bool) {
+// collect 按 seq 增量读追加日志，直到成功/错误规则命中或超时。
+// 不消费、不清空任何数据，AT 事务与旁路采集可以共存。
+func collect(sess *uart.Session, since int64, timeout time.Duration, reExpect, reErr *regexp.Regexp) ([]byte, bool) {
 	deadline := time.Now().Add(timeout)
 	var raw []byte
 	for {
-		chunk := sess.Buf.TakeAll()
-		if len(chunk) > 0 {
-			raw = append(raw, chunk...)
+		if sess.Cap != nil {
+			sess.Cap.Enqueue(nil, sess.Log.Flush())
+		} else {
+			_ = sess.Log.Flush()
+		}
+		res := sess.Log.Query(uart.QuerySpec{SinceSeq: since, Dir: uart.DirRX})
+		for _, ln := range res.Lines {
+			raw = append(raw, ln.Raw...)
+		}
+		if len(raw) > 0 {
 			s := string(raw)
 			if _, et := extractError(s, reErr); et != "" {
 				return raw, false
@@ -299,18 +308,6 @@ func collect(sess *uart.Session, timeout time.Duration, reExpect, reErr *regexp.
 			}
 		}
 		if time.Now().After(deadline) {
-			// 超时前最后一次取已到数据，并再做一次匹配判定。
-			last := sess.Buf.TakeAll()
-			raw = append(raw, last...)
-			if len(raw) > 0 {
-				s := string(raw)
-				if _, et := extractError(s, reErr); et != "" {
-					return raw, false
-				}
-				if matchedOK(s, reExpect) {
-					return raw, false
-				}
-			}
 			return raw, true
 		}
 		time.Sleep(10 * time.Millisecond)

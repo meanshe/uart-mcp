@@ -4,6 +4,7 @@ package tests
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -69,8 +70,7 @@ func resultText(res *sdk.CallToolResult) string {
 
 var expectedTools = []string{
 	"uart_ports", "uart_open", "uart_close", "uart_sessions", "uart_config",
-	"uart_send", "uart_read", "uart_control", "uart_log", "uart_devices",
-	"uart_rs485_config", "uart_at_presets", "uart_at_run",
+	"uart_send", "uart_control", "uart_log", "uart_devices", "uart_at_run",
 }
 
 func TestToolRegistration(t *testing.T) {
@@ -100,10 +100,38 @@ func TestToolRegistration(t *testing.T) {
 	}
 }
 
+// TestDuplexContract 断言「纯写发送 + seq 游标查询」的新契约确实生效。
+func TestDuplexContract(t *testing.T) {
+	cs, cleanup := newClient(t)
+	defer cleanup()
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("tools/list 失败: %v", err)
+	}
+	schemas := map[string]string{}
+	for _, tool := range res.Tools {
+		b, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatalf("序列化 %s schema 失败: %v", tool.Name, err)
+		}
+		schemas[tool.Name] = string(b)
+	}
+	for _, key := range []string{"since_seq", "pattern", "follow_s", "no_echo", "tail", "context", "dir"} {
+		if !strings.Contains(schemas["uart_log"], key) {
+			t.Errorf("uart_log schema 缺少 %s", key)
+		}
+	}
+	for _, key := range []string{"wait_ms", "wait_mode", "until"} {
+		if strings.Contains(schemas["uart_send"], key) {
+			t.Errorf("uart_send 仍是请求-响应模型，残留 %s", key)
+		}
+	}
+}
+
 func TestQueryToolsWithoutHardware(t *testing.T) {
 	cs, cleanup := newClient(t)
 	defer cleanup()
-	for _, name := range []string{"uart_ports", "uart_sessions", "uart_at_presets", "uart_devices"} {
+	for _, name := range []string{"uart_ports", "uart_sessions", "uart_devices"} {
 		res := callTool(t, cs, name, map[string]any{})
 		if res.IsError {
 			t.Errorf("%s 不应报错: %s", name, resultText(res))
@@ -122,7 +150,7 @@ func TestErrorBoundary(t *testing.T) {
 		args       map[string]any
 		wantCode   string
 	}{
-		{"empty session", "uart_read", map[string]any{"session": ""}, "INVALID_ARG"},
+		{"empty session", "uart_log", map[string]any{"session": ""}, "INVALID_ARG"},
 		{"unknown session", "uart_send", map[string]any{"session": "s999", "text": "AT"}, "SESSION_NOT_FOUND"},
 		{"bad hex", "uart_send", map[string]any{"session": "s999", "hex": "ABC"}, "SESSION_NOT_FOUND"},
 		{"unknown preset", "uart_at_run", map[string]any{"session": "s999", "preset": "nope"}, "SESSION_NOT_FOUND"},

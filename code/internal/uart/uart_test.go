@@ -1,6 +1,9 @@
 package uart
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -52,48 +55,75 @@ func TestLineEnding(t *testing.T) {
 	}
 }
 
-func TestFindFrame(t *testing.T) {
-	buf := []byte("line1\nline2\n")
-	f, rest, consumed, ok := FindFrame(buf, WaitLine, nil)
-	if !ok || string(f) != "line1\n" || string(rest) != "line2\n" || consumed != 6 {
-		t.Fatalf("line 模式异常: f=%q rest=%q consumed=%d ok=%v", f, rest, consumed, ok)
+func TestLogAppendAndQuery(t *testing.T) {
+	l := NewLog(100)
+	l.Append([]byte("line1\nline"), DirRX)
+	l.Append([]byte("2\n"), DirRX)
+	res := l.Query(QuerySpec{Dir: DirRX})
+	if len(res.Lines) != 2 || res.Lines[0].Text != "line1" || res.Lines[1].Text != "line2" {
+		t.Fatalf("跨片行化异常: %+v", res.Lines)
 	}
-	f, _, consumed, ok = FindFrame(buf, WaitAny, nil)
-	if !ok || len(f) != len(buf) || consumed != len(buf) {
-		t.Fatalf("any 模式异常: f=%q consumed=%d", f, consumed)
+	if res.NextSeq != 2 || res.Lines[0].Seq != 1 || res.Lines[1].Seq != 2 {
+		t.Fatalf("序号异常: next=%d first=%d last=%d", res.NextSeq, res.Lines[0].Seq, res.Lines[1].Seq)
 	}
-	data := []byte("ABC<END>TAIL")
-	f, rest, consumed, ok = FindFrame(data, WaitUntil, []byte("<END>"))
-	if !ok || string(f) != "ABC" || string(rest) != "TAIL" || consumed != len("<END>")+3 {
-		t.Fatalf("until 模式异常: f=%q rest=%q consumed=%d ok=%v", f, rest, consumed, ok)
+	inc := l.Query(QuerySpec{SinceSeq: 2, Dir: DirRX})
+	if len(inc.Lines) != 1 || inc.Lines[0].Text != "line2" {
+		t.Fatalf("增量游标异常: %+v", inc.Lines)
 	}
-	_, _, _, ok = FindFrame([]byte("ABC"), WaitUntil, []byte("Z"))
-	if ok {
-		t.Fatal("until 未找到分隔符时不应成帧")
+	if len(l.Query(QuerySpec{Dir: DirRX}).Lines) != 2 {
+		t.Fatal("只读查询不应消费日志")
 	}
 }
 
-func TestBuffer(t *testing.T) {
-	b := NewBuffer(8)
-	b.Append([]byte("12345"))
-	b.Append([]byte("67890"))
-	buffered, dropped, records, lastSeq, bytesRX := b.Stats()
-	if buffered != 8 || dropped != 2 || records != 2 || lastSeq != 2 || bytesRX != 10 {
-		t.Fatalf("环形缓冲统计异常: buffered=%d dropped=%d records=%d seq=%d rx=%d",
-			buffered, dropped, records, lastSeq, bytesRX)
+func TestLogPatternAndNoEcho(t *testing.T) {
+	l := NewLog(100)
+	l.Append([]byte("uname -a\r"), DirTX)
+	l.Flush()
+	l.Append([]byte("uname -a\r\nLinux board 6.1\r\n"), DirRX)
+	all := l.Query(QuerySpec{Dir: DirRX})
+	if len(all.Lines) != 2 {
+		t.Fatalf("应有回显行与输出行: %+v", all.Lines)
 	}
-	got := b.Take(3)
-	if string(got) != "345" {
-		t.Fatalf("Take(3) = %q, 期望 345（超出容量应丢最旧）", got)
+	clean := l.Query(QuerySpec{Dir: DirRX, NoEcho: true})
+	if len(clean.Lines) != 1 || clean.Lines[0].Text != "Linux board 6.1" {
+		t.Fatalf("no_echo 未排除命令行回显: %+v", clean.Lines)
 	}
-	recs, first, last := b.Query(0, 0, 0, 0, -1, "")
-	if len(recs) != 2 || *first != 1 || *last != 2 {
-		t.Fatalf("Query 异常: %d 条, first=%v last=%v", len(recs), first, last)
+	hit := l.Query(QuerySpec{Dir: DirRX, Pattern: regexp.MustCompile("Linux board"), NoEcho: true})
+	if len(hit.Lines) != 1 {
+		t.Fatalf("正则过滤异常: %+v", hit.Lines)
 	}
-	b.Clear()
-	if buffered, _, _, _, _ := b.Stats(); buffered != 0 {
-		t.Fatalf("Clear 后仍有 %d 字节", buffered)
+	ctx := l.Query(QuerySpec{Pattern: regexp.MustCompile("Linux board"), Context: 1})
+	if len(ctx.Lines) != 2 || ctx.Lines[0].Seq != 2 || ctx.Lines[1].Seq != 3 {
+		t.Fatalf("context 应带出命中行的前一行: %+v", ctx.Lines)
 	}
+}
+
+func TestCaptureFiles(t *testing.T) {
+	dir := t.TempDir()
+	c := NewCapture(CaptureConfig{
+		Enabled: true, Dir: dir, MaxBytes: 1 << 20, Retention: 2, QueueSize: 16,
+	}, "s1", "COM13")
+	defer c.Close()
+	l := NewLog(100)
+	chunk := []byte("hello\n")
+	c.Enqueue(chunk, l.Append(chunk, DirRX))
+	c.Close()
+	rawPath, jsonlPath, errText, dropped, _, _ := c.Status()
+	if errText != "" || dropped != 0 {
+		t.Fatalf("采集降级: err=%s dropped=%d", errText, dropped)
+	}
+	if rawPath == "" || jsonlPath == "" {
+		t.Fatal("未返回落盘路径")
+	}
+	raw, err := os.ReadFile(rawPath)
+	if err != nil || string(raw) != "hello\n" {
+		t.Fatalf("raw 内容异常: %q %v", raw, err)
+	}
+	jf, err := os.ReadFile(jsonlPath)
+	if err != nil || !strings.Contains(string(jf), `"text":"hello"`) {
+		t.Fatalf("jsonl 内容异常: %q %v", jf, err)
+	}
+	_ = filepath.Base(rawPath)
 }
 
 func TestSettingsNormalize(t *testing.T) {

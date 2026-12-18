@@ -28,7 +28,8 @@ type Session struct {
 	Target  string
 	Source  string
 	Backend Backend
-	Buf     *Buffer
+	Log     *Log
+	Cap     *Capture
 
 	mu      sync.Mutex
 	opMu    sync.Mutex // 串行化 send+wait 与 AT 执行，避免响应串扰
@@ -44,11 +45,14 @@ type Session struct {
 
 // NewSession 构造一个会话。抽成导出函数是为了让 AT 引擎等上层能在
 // 测试里注入 mock Backend，从而无需真实串口即可跑通全流程自检。
-func NewSession(id, port, target, source string, backend Backend, capacity int) *Session {
+func NewSession(id, port, target, source string, backend Backend, log *Log, cap *Capture) *Session {
 	now := float64(time.Now().UnixNano()) / 1e9
+	if log == nil {
+		log = NewLog(0)
+	}
 	return &Session{
 		ID: id, Port: port, Target: target, Source: source,
-		Backend: backend, Buf: NewBuffer(capacity),
+		Backend: backend, Log: log, Cap: cap,
 		state: StateReady, created: now, lastUse: now, stop: make(chan struct{}),
 	}
 }
@@ -98,45 +102,15 @@ func (s *Session) Write(wire []byte) (int, error) {
 		return n, err
 	}
 	s.bytesTX += int64(n)
+	s.appendChunk(wire[:n], DirTX)
 	return n, nil
 }
 
-// WaitFrame 等待一帧数据；超时返回 timedOut=true（不是错误）。
-func (s *Session) WaitFrame(waitMS int, mode string, delim []byte) ([]byte, bool) {
-	deadline := time.Now().Add(time.Duration(waitMS) * time.Millisecond)
-	for {
-		data := s.Buf.Peek()
-		frame, _, consumed, found := FindFrame(data, mode, delim)
-		if found {
-			s.Buf.Take(consumed)
-			s.touch()
-			return frame, false
-		}
-		if time.Now().After(deadline) {
-			// 超时前最后一次尝试：any 模式直接取走已有数据。
-			if mode == WaitAny && len(data) > 0 {
-				s.touch()
-				return s.Buf.Take(len(data)), false
-			}
-			return nil, true
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// WaitBytes 等待任意字节到达并取走全部；超时返回 nil。
-func (s *Session) WaitBytes(durationS float64) []byte {
-	deadline := time.Now().Add(time.Duration(durationS * float64(time.Second)))
-	for {
-		data := s.Buf.Peek()
-		if len(data) > 0 {
-			s.touch()
-			return s.Buf.Take(len(data))
-		}
-		if time.Now().After(deadline) {
-			return nil
-		}
-		time.Sleep(10 * time.Millisecond)
+// appendChunk 把一批字节写入追加日志并投递给采集旁路。
+func (s *Session) appendChunk(chunk []byte, dir string) {
+	lines := s.Log.Append(chunk, dir)
+	if s.Cap != nil {
+		s.Cap.Enqueue(chunk, lines)
 	}
 }
 
@@ -151,7 +125,8 @@ func (s *Session) readLoop() {
 		}
 		n, err := s.Backend.Read(buf)
 		if n > 0 {
-			s.Buf.Append(buf[:n])
+			s.appendChunk(buf[:n], DirRX)
+			s.touch()
 			logx.Debug("uart_rx", "session", s.ID, "port", s.Port, "bytes", n)
 		}
 		if err != nil {
@@ -191,6 +166,11 @@ func (s *Session) Close() (string, error) {
 		logx.Error("uart_close_error", "session", s.ID, "port", s.Port, "detail", err.Error())
 	}
 	s.wg.Wait()
+	// 收尾：吐出残留半行并排空采集队列，会话关闭后日志文件仍保留。
+	if s.Cap != nil {
+		s.Cap.Enqueue(nil, s.Log.Flush())
+		s.Cap.Close()
+	}
 	s.setState(StateClosed, firstErr)
 	logx.Info("uart_closed", "session", s.ID, "port", s.Port)
 	return firstErr, nil
@@ -206,7 +186,13 @@ func (s *Session) Snapshot() contracts.SessionInfo {
 	rs := s.Backend.RS485State()
 	s.mu.Unlock()
 
-	buffered, dropped, records, lastSeq, bytesRX := s.Buf.Stats()
+	lines, lastSeq, bytesRX, _, droppedLines, pendingRX, pendingTX := s.Log.Stats()
+	var rawPath, jsonlPath, capErr string
+	var capDropped, capBytes int64
+	var capEnabled bool
+	if s.Cap != nil {
+		rawPath, jsonlPath, capErr, capDropped, capBytes, capEnabled = s.Cap.Status()
+	}
 	now := float64(time.Now().UnixNano()) / 1e9
 	return contracts.SessionInfo{
 		Session: s.ID, Port: s.Port, Target: s.Target, Source: s.Source,
@@ -221,8 +207,10 @@ func (s *Session) Snapshot() contracts.SessionInfo {
 			RTSActiveHigh: rs.RTSActiveHigh,
 			DelayBeforeMS: rs.DelayBeforeMS, DelayAfterMS: rs.DelayAfterMS,
 		},
-		BytesRX: bytesRX, BytesTX: bytesTX, DroppedBytes: dropped,
-		BufferedBytes: int64(buffered), Records: records, LastSeq: lastSeq,
+		BytesRX: bytesRX, BytesTX: bytesTX, DroppedLines: droppedLines,
+		Lines: lines, PendingBytes: pendingRX + pendingTX, LastSeq: lastSeq,
+		CaptureRaw: rawPath, CaptureJsonl: jsonlPath, CaptureError: capErr,
+		CaptureDropped: capDropped, CaptureBytes: capBytes, CaptureEnabled: capEnabled,
 		Created: created, LastUsed: lastUse, IdleS: now - lastUse,
 		Open: !closed, Error: errText,
 	}
@@ -231,11 +219,12 @@ func (s *Session) Snapshot() contracts.SessionInfo {
 // StoreConfig 是 Store 的容量与回收参数。
 type StoreConfig struct {
 	MaxSessions    int
-	BufferBytes    int
+	MaxLogLines    int
 	SessionTTLS    int
 	ReaperInterval int
 	HistorySize    int
 	RS485          RS485Config
+	Capture        CaptureConfig
 }
 
 // Store 管理所有会话（含已关闭的历史记录）。
@@ -252,8 +241,8 @@ func NewStore(cfg StoreConfig) *Store {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 16
 	}
-	if cfg.BufferBytes <= 0 {
-		cfg.BufferBytes = 65536
+	if cfg.MaxLogLines <= 0 {
+		cfg.MaxLogLines = 4096
 	}
 	if cfg.HistorySize <= 0 {
 		cfg.HistorySize = 20
@@ -299,7 +288,9 @@ func (st *Store) Open(port, target, source string, s Settings, rs RS485Config) (
 			"backend", state.Backend, "capability", state.Capability)
 	}
 
-	sess := NewSession(id, port, target, source, backend, st.cfg.BufferBytes)
+	log := NewLog(st.cfg.MaxLogLines)
+	capture := NewCapture(st.cfg.Capture, id, port)
+	sess := NewSession(id, port, target, source, backend, log, capture)
 	sess.Start()
 
 	st.mu.Lock()

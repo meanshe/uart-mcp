@@ -3,7 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
-	"os"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -90,8 +90,10 @@ func OpenHandler(_ context.Context, rt *Runtime, in contracts.OpenInput) (contra
 	out.Session, out.Port, out.Target, out.Source = snap.Session, snap.Port, snap.Target, snap.Source
 	out.Settings, out.RS485 = snap.Settings, snap.RS485
 	out.BytesRX, out.BytesTX = snap.BytesRX, snap.BytesTX
-	out.DroppedBytes, out.BufferedBytes = snap.DroppedBytes, snap.BufferedBytes
-	out.Records, out.Created, out.Open = snap.Records, snap.Created, snap.Open
+	out.Lines, out.LastSeq = snap.Lines, snap.LastSeq
+	out.CaptureRaw, out.CaptureJsonl = snap.CaptureRaw, snap.CaptureJsonl
+	out.CaptureError, out.CaptureEnabled = snap.CaptureError, snap.CaptureEnabled
+	out.Created, out.Open = snap.Created, snap.Open
 	return out, nil
 }
 
@@ -183,40 +185,62 @@ func ConfigHandler(_ context.Context, rt *Runtime, in contracts.ConfigInput) (co
 		next.Mode = uart.Mode(strings.ToLower(in.Mode))
 	}
 	// TimeoutS 是 float64，JSON 缺省与显式 0 都会得到零值。
-	// 用 > 0 判空，避免"只查询"被误判成改参、进而清空接收缓冲并重新下发 DCB。
+	// 用 > 0 判空，避免"只查询"被误判成改参、进而重新下发 DCB。
 	if in.TimeoutS > 0 {
 		next.TimeoutS = in.TimeoutS
 	}
-	out.Changed = next != old
-	if out.Changed {
-		// 改参前 drain 缓冲，避免旧帧被误当响应。
-		sess.Buf.Clear()
-		st := sess.Backend.RS485State()
+	paramChanged := next != old
+	rs485Requested := in.Mode != "" || in.RTSActiveHigh != nil || in.AutoDirection != nil ||
+		in.DelayBeforeMS > 0 || in.DelayAfterMS > 0
+	out.Changed = paramChanged || rs485Requested
+	if paramChanged {
 		if err := sess.Backend.SetSettings(next); err != nil {
 			_ = sess.Backend.SetSettings(old)
 			out.RolledBack = true
 			logx.Error("uart_config_rollback", "session", sess.ID, "detail", err.Error())
 			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
 		}
-		if next.Mode != old.Mode {
-			if next.Mode == uart.ModeRS485 {
-				cfg := rs485From(rt.Cfg)
-				cfg.Enabled = true
-				if _, err := sess.Backend.ApplyRS485(cfg); err != nil {
-					_ = sess.Backend.SetSettings(old)
-					_ = sess.Backend.RollbackRS485()
-					out.RolledBack = true
-					return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
-				}
-			} else {
-				if err := sess.Backend.RollbackRS485(); err != nil {
-					logx.Error("rs485_rollback", "event", "config_mode_switch", "session", sess.ID, "detail", err.Error())
-				}
+	}
+	if rs485Requested {
+		st := sess.Backend.RS485State()
+		if in.Mode != "" && next.Mode != uart.ModeRS232 && next.Mode != uart.ModeRS485 {
+			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
+				mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("mode=%q 非法", next.Mode), "mode 取值：rs232 / rs485"))
+		}
+		cfg := uart.RS485Config{
+			Enabled:       next.Mode == uart.ModeRS485,
+			AutoDirection: st.AutoDirection,
+			RTSActiveHigh: st.RTSActiveHigh,
+			DelayBeforeMS: st.DelayBeforeMS, DelayAfterMS: st.DelayAfterMS,
+		}
+		if in.AutoDirection != nil {
+			cfg.AutoDirection = *in.AutoDirection
+		}
+		if in.RTSActiveHigh != nil {
+			cfg.RTSActiveHigh = *in.RTSActiveHigh
+		}
+		if in.DelayBeforeMS > 0 {
+			cfg.DelayBeforeMS = in.DelayBeforeMS
+		}
+		if in.DelayAfterMS > 0 {
+			cfg.DelayAfterMS = in.DelayAfterMS
+		}
+		newState, err := sess.Backend.ApplyRS485(cfg)
+		if err != nil {
+			if paramChanged {
+				_ = sess.Backend.SetSettings(old)
 			}
-		} else if st.Mode == uart.ModeRS485 {
-			cfg := rs485From(rt.Cfg)
-			cfg.Enabled = true
-			_, _ = sess.Backend.ApplyRS485(cfg)
+			_ = sess.Backend.RollbackRS485()
+			out.RolledBack = true
+			logx.Error("rs485_rollback", "event", "config_apply_failed", "session", sess.ID, "detail", err.Error())
+			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
+		}
+		if newState.Capability == uart.CapDegraded {
+			out.Note = "当前平台无内核 RS485 ioctl，方向翻转为用户态 RTS（degraded），需示波器实测时序"
+		}
+	} else if paramChanged && next.Mode != old.Mode && next.Mode == uart.ModeRS232 {
+		if err := sess.Backend.RollbackRS485(); err != nil {
+			logx.Error("rs485_rollback", "event", "config_mode_switch", "session", sess.ID, "detail", err.Error())
 		}
 	}
 	out.Settings = settingsInfo(sess.Backend.GetSettings())
@@ -239,34 +263,7 @@ func SendHandler(_ context.Context, rt *Runtime, in contracts.SendInput) (contra
 			mcperrors.New(mcperrors.CodeInvalidArg, "发送数据编码失败",
 				"text / hex 二选一；hex 必须为偶数个十六进制字符（可含空格与 0x 前缀）").WithDetail(err.Error()))
 	}
-	// WaitMS 用指针区分「未传（用默认）」与「显式 0（不等响应）」。
-	waitMS := rt.Cfg.DefaultWaitMS
-	if in.WaitMS != nil {
-		waitMS = *in.WaitMS
-	}
-	waitMS = clampInt(waitMS, 0, rt.Cfg.MaxWaitMS)
-	waitMode := defaultStr(in.WaitMode, uart.WaitAny)
-	if !uart.IsValidWaitMode(waitMode) {
-		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-			mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("wait_mode=%q 非法", waitMode),
-				"wait_mode 取值：any / line / until"))
-	}
-	var delim []byte
-	if waitMode == uart.WaitUntil {
-		if strings.TrimSpace(in.Until) == "" {
-			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-				mcperrors.New(mcperrors.CodeInvalidArg, "wait_mode=until 需要同时给 until",
-					"until 是字符串或 0x 开头的十六进制串"))
-		}
-		delim, err = uart.ParseUntil(in.Until)
-		if err != nil {
-			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-				mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("until=%q 非法", in.Until), err.Error()))
-		}
-	}
-
-	unlock := sess.OpLock()
-	defer unlock()
+	// 纯写：不等响应、不取走任何数据。响应统一由 uart_log 按 seq 增量读取。
 	n, err := sess.Write(wire)
 	if err != nil {
 		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, mcperrors.From(err).WithSession(sess.ID))
@@ -274,90 +271,12 @@ func SendHandler(_ context.Context, rt *Runtime, in contracts.SendInput) (contra
 	out.Session = sess.ID
 	out.SentBytes, out.SentHex = n, uart.HexString(wire[:n])
 	out.PayloadBytes, out.PayloadHex = len(payload), uart.HexString(payload)
-	out.LineEnding, out.WaitMode, out.WaitMS = in.LineEnding, waitMode, waitMS
-	if waitMS > 0 {
-		frame, timedOut := sess.WaitFrame(waitMS, waitMode, delim)
-		out.ResponseBytes, out.TimedOut = len(frame), timedOut
-		if len(frame) > 0 {
-			text, hexOut, derr := uart.DecodeOutput(frame, "text", defaultStr(in.Encoding, "utf-8"), "replace")
-			out.ResponseText, out.ResponseHex = text, uart.HexString(frame)
-			if derr != nil {
-				out.ResponseText = ""
-				out.ResponseHex = "decode failed: " + derr.Error()
-			} else {
-				_ = hexOut
-			}
-		}
-	}
+	out.LineEnding, out.TxSeq = in.LineEnding, sess.Log.LastSeq()
 	logx.Debug("uart_tx", "session", sess.ID, "port", sess.Port, "bytes", n)
 	return out, nil
 }
 
-// ---------------- 7. uart_read ----------------
-
-func ReadHandler(_ context.Context, rt *Runtime, in contracts.ReadInput) (contracts.ReadOutput, error) {
-	out := contracts.ReadOutput{OK: true}
-	sess, err := requireSession(rt, in.Session)
-	if err != nil {
-		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
-	}
-	duration := in.DurationS
-	if duration < 0 {
-		duration = 0
-	}
-	if duration > rt.Cfg.MaxReadS {
-		duration = rt.Cfg.MaxReadS
-	}
-	if in.Clear {
-		sess.Buf.Clear()
-	}
-	mode := defaultStr(in.Mode, "text")
-	if mode != "text" && mode != "hex" {
-		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-			mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("mode=%q 非法", mode), "mode 取值：text / hex"))
-	}
-	raw := sess.WaitBytes(duration)
-	text, hexOut, derr := uart.DecodeOutput(raw, mode, defaultStr(in.Encoding, "utf-8"), defaultStr(in.Errors, "replace"))
-	if derr != nil {
-		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-			mcperrors.New(mcperrors.CodeInvalidArg, "解码接收数据失败", errText(derr)).WithDetail(derr.Error()))
-	}
-	buffered, dropped, _, lastSeq, _ := sess.Buf.Stats()
-	out.Session, out.Bytes, out.Mode = sess.ID, len(raw), mode
-	out.Text, out.Hex = text, hexOut
-	if mode == "hex" {
-		out.Hex = uart.HexString(raw)
-	}
-	out.TimedOut = len(raw) == 0
-	out.DroppedBytes, out.BufferedBytes, out.LastSeq = dropped, int64(buffered), lastSeq
-	if in.Save != "" && len(raw) > 0 {
-		path := in.Save
-		if err := os.WriteFile(path, raw, 0o600); err != nil {
-			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-				mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("保存失败：%s", path),
-					"检查目录是否存在、是否有写权限").WithDetail(err.Error()))
-		}
-		abs, _ := os.Getwd()
-		out.SavedTo = joinAbs(abs, path)
-	}
-	return out, nil
-}
-
-func errText(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
-}
-
-func joinAbs(cwd, path string) string {
-	if strings.HasPrefix(path, "/") || (len(path) > 1 && path[1] == ':') {
-		return path
-	}
-	return cwd + string(os.PathSeparator) + path
-}
-
-// ---------------- 8. uart_control ----------------
+// ---------------- 7. uart_control ----------------
 
 func ControlHandler(_ context.Context, rt *Runtime, in contracts.ControlInput) (contracts.ControlOutput, error) {
 	out := contracts.ControlOutput{OK: true}
@@ -436,38 +355,88 @@ func ControlHandler(_ context.Context, rt *Runtime, in contracts.ControlInput) (
 	return out, nil
 }
 
-// ---------------- 9. uart_log ----------------
+// ---------------- 8. uart_log（唯一查询入口） ----------------
 
 func LogHandler(_ context.Context, rt *Runtime, in contracts.LogInput) (contracts.LogOutput, error) {
-	out := contracts.LogOutput{OK: true, Records: []contracts.RecordInfo{}}
+	out := contracts.LogOutput{OK: true, Lines: []contracts.LineInfo{}}
 	sess, err := requireSession(rt, in.Session)
 	if err != nil {
 		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
 	}
-	records, first, last := sess.Buf.Query(in.SinceS, in.UntilS, in.FromSeq, in.Count, in.MaxRecords, in.Grep)
-	for _, r := range records {
-		out.Records = append(out.Records, contracts.RecordInfo{Seq: r.Seq, T: r.T, Len: len(r.Data)})
-	}
-	raw := uart.JoinRecords(records)
 	mode := defaultStr(in.Mode, "text")
-	text, hexOut, derr := uart.DecodeOutput(raw, mode, defaultStr(in.Encoding, "utf-8"), defaultStr(in.Errors, "replace"))
+	if mode != "text" && mode != "hex" {
+		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
+			mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("mode=%q 非法", mode), "mode 取值：text / hex"))
+	}
+	dir := defaultStr(in.Dir, uart.DirRX)
+	if dir != uart.DirRX && dir != uart.DirTX {
+		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
+			mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("dir=%q 非法", dir), "dir 取值：rx / tx"))
+	}
+	var re *regexp.Regexp
+	if strings.TrimSpace(in.Pattern) != "" {
+		re, err = regexp.Compile(in.Pattern)
+		if err != nil {
+			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
+				mcperrors.New(mcperrors.CodeInvalidArg, "pattern 正则非法", err.Error()))
+		}
+	}
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	follow := in.FollowS
+	if follow < 0 {
+		follow = 0
+	}
+	if follow > rt.Cfg.MaxReadS {
+		follow = rt.Cfg.MaxReadS
+	}
+	spec := uart.QuerySpec{
+		SinceSeq: in.SinceSeq, Dir: dir, Pattern: re, Invert: in.Invert,
+		Context: in.Context, Tail: in.Tail, Limit: limit, NoEcho: in.NoEcho,
+	}
+	deadline := time.Now().Add(time.Duration(follow * float64(time.Second)))
+	var res uart.QueryResult
+	for {
+		// 长轮询前吐出残留半行，保证「等提示符」不依赖固定 sleep。
+		if sess.Cap != nil {
+			sess.Cap.Enqueue(nil, sess.Log.Flush())
+		} else {
+			_ = sess.Log.Flush()
+		}
+		res = sess.Log.Query(spec)
+		if len(res.Lines) > 0 || follow <= 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var raw []byte
+	for _, ln := range res.Lines {
+		out.Lines = append(out.Lines, contracts.LineInfo{
+			Seq: ln.Seq, T: ln.T, Dir: ln.Dir, Len: len(ln.Raw), Text: ln.Text,
+		})
+		raw = append(raw, ln.Raw...)
+	}
+	if len(res.Lines) > 0 {
+		first, last := res.Lines[0].Seq, res.Lines[len(res.Lines)-1].Seq
+		out.FirstSeq, out.LastSeq = &first, &last
+	}
+	text, _, derr := uart.DecodeOutput(raw, mode, "utf-8", "replace")
 	if derr != nil {
 		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-			mcperrors.New(mcperrors.CodeInvalidArg, "解码接收记录失败", derr.Error()))
+			mcperrors.New(mcperrors.CodeInvalidArg, "解码日志失败", derr.Error()))
 	}
-	buffered, dropped, _, _, _ := sess.Buf.Stats()
-	out.Session, out.RecordCount, out.Bytes = sess.ID, len(records), len(raw)
-	out.FirstSeq, out.LastSeq = first, last
-	out.Text, out.Hex = text, hexOut
-	if mode == "hex" {
-		out.Hex = uart.HexString(raw)
+	if sess.Cap != nil {
+		out.CaptureRaw, out.CaptureJsonl, out.CaptureError, out.CaptureDropped, _, _ = sess.Cap.Status()
 	}
-	out.SinceS, out.UntilS, out.FromSeq, out.Grep = in.SinceS, in.UntilS, in.FromSeq, in.Grep
-	out.DroppedBytes, out.BufferedBytes = dropped, int64(buffered)
+	out.Session, out.LineCount, out.Bytes = sess.ID, len(res.Lines), len(raw)
+	out.Text, out.Hex, out.NextSeq = text, uart.HexString(raw), res.NextSeq
+	out.Candidates, out.TimedOut = res.Candidates, follow > 0 && len(res.Lines) == 0
 	return out, nil
 }
 
-// ---------------- 10. uart_devices ----------------
+// ---------------- 9. uart_devices（可选扩展） ----------------
 
 func DevicesHandler(_ context.Context, rt *Runtime, in contracts.DevicesInput) (contracts.DevicesOutput, error) {
 	action := defaultStr(strings.ToLower(in.Action), "list")
@@ -501,120 +470,7 @@ func DevicesHandler(_ context.Context, rt *Runtime, in contracts.DevicesInput) (
 	return out, nil
 }
 
-// ---------------- 11. uart_rs485_config ----------------
-
-func RS485Handler(_ context.Context, rt *Runtime, in contracts.RS485Input) (contracts.RS485Output, error) {
-	out := contracts.RS485Output{OK: true}
-	sess, err := requireSession(rt, in.Session)
-	if err != nil {
-		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
-	}
-	out.Session = sess.ID
-	st := sess.Backend.RS485State()
-	fillRS485 := func(s uart.RS485State) {
-		out.Mode, out.AutoDirection = string(s.Mode), s.AutoDirection
-		out.Backend, out.Capability = s.Backend, s.Capability
-		out.RTSActiveHigh = s.RTSActiveHigh
-		out.DelayBeforeMS, out.DelayAfterMS = s.DelayBeforeMS, s.DelayAfterMS
-	}
-	fillRS485(st)
-
-	// mode 为空 → 纯查询。
-	if strings.TrimSpace(in.Mode) == "" && in.RTSActiveHigh == nil && in.AutoDirection == nil &&
-		in.DelayBeforeMS == 0 && in.DelayAfterMS == 0 {
-		if out.Capability == uart.CapDegraded {
-			out.Note = "当前平台无内核 RS485 ioctl，方向翻转为用户态 RTS（degraded），不保证微秒级精度"
-		}
-		return out, nil
-	}
-	mode := uart.Mode(strings.ToLower(defaultStr(in.Mode, string(st.Mode))))
-	if mode != uart.ModeRS232 && mode != uart.ModeRS485 {
-		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-			mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("mode=%q 非法", mode), "mode 取值：rs232 / rs485"))
-	}
-	cfg := uart.RS485Config{
-		Enabled:       mode == uart.ModeRS485,
-		AutoDirection: st.AutoDirection,
-		RTSActiveHigh: st.RTSActiveHigh,
-		DelayBeforeMS: st.DelayBeforeMS, DelayAfterMS: st.DelayAfterMS,
-	}
-	if in.AutoDirection != nil {
-		cfg.AutoDirection = *in.AutoDirection
-	}
-	if in.RTSActiveHigh != nil {
-		cfg.RTSActiveHigh = *in.RTSActiveHigh
-	}
-	if in.DelayBeforeMS > 0 {
-		cfg.DelayBeforeMS = in.DelayBeforeMS
-	}
-	if in.DelayAfterMS > 0 {
-		cfg.DelayAfterMS = in.DelayAfterMS
-	}
-	newState, err := sess.Backend.ApplyRS485(cfg)
-	if err != nil {
-		_ = sess.Backend.RollbackRS485()
-		out.RolledBack = true
-		logx.Error("rs485_rollback", "event", "apply_failed", "session", sess.ID, "detail", err.Error())
-		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
-	}
-	fillRS485(newState)
-	out.Changed = true
-	if newState.Capability == uart.CapDegraded {
-		out.Note = "Windows 无内核 RS485 ioctl，方向翻转为用户态 RTS；时序精度受调度抖动影响，需示波器实测"
-	}
-	if newState.Capability == uart.CapUnsupported {
-		out.Note = "后端不支持 RS485 方向控制"
-	}
-	logx.Info("rs485_config", "session", sess.ID, "port", sess.Port,
-		"mode", out.Mode, "backend", out.Backend, "capability", out.Capability)
-	return out, nil
-}
-
-// ---------------- 12. uart_at_presets ----------------
-
-func ATPresetsHandler(_ context.Context, rt *Runtime, in contracts.ATPresetsInput) (contracts.ATPresetsOutput, error) {
-	action := defaultStr(strings.ToLower(in.Action), "list")
-	out := contracts.ATPresetsOutput{OK: true, Presets: []contracts.PresetEntry{}, Source: "config"}
-	switch action {
-	case "list":
-		out.Presets = rt.Presets.List()
-		out.Count = len(out.Presets)
-	case "get":
-		if strings.TrimSpace(in.Name) == "" {
-			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-				mcperrors.New(mcperrors.CodeInvalidArg, "缺少参数 name", "get 需要给预设名"))
-		}
-		p, src, ok := rt.Presets.Get(in.Name)
-		if !ok {
-			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-				mcperrors.New(mcperrors.CodePresetNotFound, fmt.Sprintf("预设不存在：%s", in.Name),
-					"用 uart_at_presets {action:\"list\"} 查看可用预设"))
-		}
-		copyP := p
-		out.Preset, out.Source = &copyP, src
-		out.Presets = []contracts.PresetEntry{{Name: in.Name, Source: src, Preset: p}}
-		out.Count = 1
-	case "register":
-		if in.Preset == nil {
-			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-				mcperrors.New(mcperrors.CodeInvalidArg, "缺少参数 preset", "register 需要给预设体（至少含 cmd）"))
-		}
-		if err := rt.Presets.Register(in.Name, *in.Preset); err != nil {
-			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
-		}
-		copyP := *in.Preset
-		out.Preset, out.Registered, out.Source = &copyP, true, "runtime"
-		out.Presets = rt.Presets.List()
-		out.Count = len(out.Presets)
-	default:
-		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-			mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("action=%q 非法", action),
-				"action 取值：list / get / register"))
-	}
-	return out, nil
-}
-
-// ---------------- 13. uart_at_run ----------------
+// ---------------- 10. uart_at_run（可选扩展） ----------------
 
 func ATRunHandler(ctx context.Context, rt *Runtime, in contracts.ATRunInput) (contracts.ATRunOutput, error) {
 	out := contracts.ATRunOutput{OK: true, Captures: map[string]string{}}

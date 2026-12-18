@@ -44,14 +44,14 @@ func (m *mockBackend) Write(p []byte) (int, error) {
 	}
 	m.mu.Unlock()
 	if len(resp) > 0 {
-		m.sess.Buf.Append(resp)
+		m.sess.Log.Append(resp, uart.DirRX)
 	}
 	return len(p), nil
 }
 
 func newMockSession(script [][]byte) *uart.Session {
 	mb := &mockBackend{script: script}
-	sess := uart.NewSession("s1", "MOCK", "MOCK", "direct", mb, 4096)
+	sess := uart.NewSession("s1", "MOCK", "MOCK", "direct", mb, uart.NewLog(4096), nil)
 	mb.sess = sess
 	return sess
 }

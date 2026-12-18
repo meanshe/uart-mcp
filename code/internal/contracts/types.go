@@ -1,4 +1,4 @@
-// Package contracts 定义 13 个 MCP 工具的输入输出契约。
+// Package contracts 定义 10 个 MCP 工具的输入输出契约（8 核心 + 2 可选扩展）。
 //
 // 只放纯 struct 与 tag，不含业务逻辑，也不 import MCP SDK —— 这样
 // internal/tools 与 internal/mcp 之间不会形成循环依赖。
@@ -60,31 +60,39 @@ type RS485Info struct {
 
 // SessionInfo 是会话快照。
 type SessionInfo struct {
-	Session       string    `json:"session" jsonschema:"会话 id"`
-	Port          string    `json:"port" jsonschema:"物理端口"`
-	Target        string    `json:"target" jsonschema:"open 时传入的原始目标（可能是别名）"`
-	Source        string    `json:"source" jsonschema:"direct / registry"`
-	State         string    `json:"state" jsonschema:"opening / ready / busy / dead / closing / closed"`
-	Settings      Settings  `json:"settings" jsonschema:"当前串口参数"`
-	RS485         RS485Info `json:"rs485" jsonschema:"RS485 配置快照"`
-	BytesRX       int64     `json:"bytes_rx" jsonschema:"累计接收字节"`
-	BytesTX       int64     `json:"bytes_tx" jsonschema:"累计发送字节"`
-	DroppedBytes  int64     `json:"dropped_bytes" jsonschema:"因缓冲溢出丢弃的字节"`
-	BufferedBytes int64     `json:"buffered_bytes" jsonschema:"当前缓冲字节"`
-	Records       int       `json:"records" jsonschema:"接收记录条数"`
-	LastSeq       int64     `json:"last_seq" jsonschema:"最后一条记录序号"`
-	Created       float64   `json:"created" jsonschema:"创建时间（epoch 秒）"`
-	LastUsed      float64   `json:"last_used" jsonschema:"最后使用时间（epoch 秒）"`
-	IdleS         float64   `json:"idle_s" jsonschema:"空闲秒数"`
-	Open          bool      `json:"open" jsonschema:"是否处于打开状态"`
-	Error         string    `json:"error,omitempty" jsonschema:"读线程异常信息"`
+	Session        string    `json:"session" jsonschema:"会话 id"`
+	Port           string    `json:"port" jsonschema:"物理端口"`
+	Target         string    `json:"target" jsonschema:"open 时传入的原始目标（可能是别名）"`
+	Source         string    `json:"source" jsonschema:"direct / registry"`
+	State          string    `json:"state" jsonschema:"opening / ready / busy / dead / closing / closed"`
+	Settings       Settings  `json:"settings" jsonschema:"当前串口参数"`
+	RS485          RS485Info `json:"rs485" jsonschema:"RS485 配置快照"`
+	BytesRX        int64     `json:"bytes_rx" jsonschema:"累计接收字节"`
+	BytesTX        int64     `json:"bytes_tx" jsonschema:"累计发送字节"`
+	Lines          int       `json:"lines" jsonschema:"当前保留的日志行数"`
+	DroppedLines   int64     `json:"dropped_lines" jsonschema:"因行数上限丢弃的行数"`
+	PendingBytes   int       `json:"pending_bytes" jsonschema:"尚未成行的半行字节数"`
+	LastSeq        int64     `json:"last_seq" jsonschema:"最后一行日志序号"`
+	CaptureRaw     string    `json:"capture_raw,omitempty" jsonschema:"原始流落盘路径，可用于 tail -F"`
+	CaptureJsonl   string    `json:"capture_jsonl,omitempty" jsonschema:"结构化行日志落盘路径"`
+	CaptureError   string    `json:"capture_error,omitempty" jsonschema:"采集降级原因，空表示正常"`
+	CaptureDropped int64     `json:"capture_dropped" jsonschema:"因队列满或采集未启用而未落盘的事件数"`
+	CaptureBytes   int64     `json:"capture_bytes" jsonschema:"已写入 raw 文件的字节数"`
+	CaptureEnabled bool      `json:"capture_enabled" jsonschema:"采集旁路是否启用"`
+	Created        float64   `json:"created" jsonschema:"创建时间（epoch 秒）"`
+	LastUsed       float64   `json:"last_used" jsonschema:"最后使用时间（epoch 秒）"`
+	IdleS          float64   `json:"idle_s" jsonschema:"空闲秒数"`
+	Open           bool      `json:"open" jsonschema:"是否处于打开状态"`
+	Error          string    `json:"error,omitempty" jsonschema:"读线程异常信息"`
 }
 
-// RecordInfo 是一条接收记录。
-type RecordInfo struct {
-	Seq int64   `json:"seq" jsonschema:"记录序号"`
-	T   float64 `json:"t" jsonschema:"接收时刻（epoch 秒）"`
-	Len int     `json:"len" jsonschema:"本条记录字节数"`
+// LineInfo 是 uart_log 返回的一行。
+type LineInfo struct {
+	Seq  int64   `json:"seq" jsonschema:"行序号，单调递增"`
+	T    float64 `json:"t" jsonschema:"时刻（epoch 秒）"`
+	Dir  string  `json:"dir" jsonschema:"方向 rx / tx"`
+	Len  int     `json:"len" jsonschema:"原始字节数"`
+	Text string  `json:"text" jsonschema:"行文本（已剥行尾）"`
 }
 
 // DeviceEntry 是端口别名登记项。
@@ -127,7 +135,7 @@ type PresetEntry struct {
 	Preset Preset `json:"preset" jsonschema:"预设内容"`
 }
 
-// ---------- 1. uart_ports ----------
+// ---------- 1. uart_ports（核心） ----------
 
 type PortsInput struct {
 	IncludeBusy bool `json:"include_busy,omitempty" jsonschema:"是否包含已被占用的端口，默认 false"`
@@ -144,7 +152,7 @@ type PortsOutput struct {
 	Hint        string      `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
 }
 
-// ---------- 2. uart_open ----------
+// ---------- 2. uart_open（核心） ----------
 
 type OpenInput struct {
 	Port        string  `json:"port" jsonschema:"物理端口名或登记别名，必填"`
@@ -158,26 +166,29 @@ type OpenInput struct {
 }
 
 type OpenOutput struct {
-	OK            bool      `json:"ok" jsonschema:"打开是否成功"`
-	Session       string    `json:"session" jsonschema:"会话 id"`
-	Port          string    `json:"port" jsonschema:"物理端口"`
-	Target        string    `json:"target" jsonschema:"open 时传入的原始目标"`
-	Source        string    `json:"source" jsonschema:"direct / registry"`
-	Settings      Settings  `json:"settings" jsonschema:"生效的串口参数"`
-	RS485         RS485Info `json:"rs485" jsonschema:"RS485 配置快照"`
-	BytesRX       int64     `json:"bytes_rx" jsonschema:"累计接收字节"`
-	BytesTX       int64     `json:"bytes_tx" jsonschema:"累计发送字节"`
-	DroppedBytes  int64     `json:"dropped_bytes" jsonschema:"丢弃字节"`
-	BufferedBytes int64     `json:"buffered_bytes" jsonschema:"缓冲字节"`
-	Records       int       `json:"records" jsonschema:"接收记录数"`
-	Created       float64   `json:"created" jsonschema:"创建时间（epoch 秒）"`
-	Open          bool      `json:"open" jsonschema:"是否打开"`
-	Code          string    `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
-	Message       string    `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
-	Hint          string    `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
+	OK             bool      `json:"ok" jsonschema:"打开是否成功"`
+	Session        string    `json:"session" jsonschema:"会话 id"`
+	Port           string    `json:"port" jsonschema:"物理端口"`
+	Target         string    `json:"target" jsonschema:"open 时传入的原始目标"`
+	Source         string    `json:"source" jsonschema:"direct / registry"`
+	Settings       Settings  `json:"settings" jsonschema:"生效的串口参数"`
+	RS485          RS485Info `json:"rs485" jsonschema:"RS485 配置快照"`
+	CaptureRaw     string    `json:"capture_raw,omitempty" jsonschema:"原始流落盘路径，可直接 tail -F"`
+	CaptureJsonl   string    `json:"capture_jsonl,omitempty" jsonschema:"结构化行日志落盘路径"`
+	CaptureError   string    `json:"capture_error,omitempty" jsonschema:"采集降级原因，空表示正常"`
+	CaptureEnabled bool      `json:"capture_enabled" jsonschema:"采集旁路是否启用"`
+	BytesRX        int64     `json:"bytes_rx" jsonschema:"累计接收字节"`
+	BytesTX        int64     `json:"bytes_tx" jsonschema:"累计发送字节"`
+	Lines          int       `json:"lines" jsonschema:"当前日志行数"`
+	LastSeq        int64     `json:"last_seq" jsonschema:"当前最后一行序号"`
+	Created        float64   `json:"created" jsonschema:"创建时间（epoch 秒）"`
+	Open           bool      `json:"open" jsonschema:"是否打开"`
+	Code           string    `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
+	Message        string    `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
+	Hint           string    `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
 }
 
-// ---------- 3. uart_close ----------
+// ---------- 3. uart_close（核心） ----------
 
 type CloseInput struct {
 	Session string `json:"session,omitempty" jsonschema:"会话 id；与 all 二选一"`
@@ -197,7 +208,7 @@ type CloseOutput struct {
 	Hint          string   `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
 }
 
-// ---------- 4. uart_sessions ----------
+// ---------- 4. uart_sessions（核心） ----------
 
 type SessionsInput struct {
 	IncludeClosed bool `json:"include_closed,omitempty" jsonschema:"是否包含已关闭会话的历史记录"`
@@ -216,17 +227,21 @@ type SessionsOutput struct {
 	Hint            string        `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
 }
 
-// ---------- 5. uart_config ----------
+// ---------- 5. uart_config（核心，含 RS485 方向参数） ----------
 
 type ConfigInput struct {
-	Session     string  `json:"session" jsonschema:"会话 id，必填"`
-	Baudrate    int     `json:"baudrate,omitempty" jsonschema:"波特率，0 表示不改"`
-	Bytesize    int     `json:"bytesize,omitempty" jsonschema:"数据位，0 表示不改"`
-	Parity      string  `json:"parity,omitempty" jsonschema:"校验位，空表示不改"`
-	Stopbits    float64 `json:"stopbits,omitempty" jsonschema:"停止位，0 表示不改"`
-	FlowControl string  `json:"flow_control,omitempty" jsonschema:"流控，空表示不改"`
-	Mode        string  `json:"mode,omitempty" jsonschema:"电气模式 rs232 / rs485，空表示不改"`
-	TimeoutS    float64 `json:"timeout_s,omitempty" jsonschema:"读超时秒数，0 或不传表示不改；有效值 > 0"`
+	Session       string  `json:"session" jsonschema:"会话 id，必填"`
+	Baudrate      int     `json:"baudrate,omitempty" jsonschema:"波特率，0 表示不改"`
+	Bytesize      int     `json:"bytesize,omitempty" jsonschema:"数据位，0 表示不改"`
+	Parity        string  `json:"parity,omitempty" jsonschema:"校验位，空表示不改"`
+	Stopbits      float64 `json:"stopbits,omitempty" jsonschema:"停止位，0 表示不改"`
+	FlowControl   string  `json:"flow_control,omitempty" jsonschema:"流控，空表示不改"`
+	Mode          string  `json:"mode,omitempty" jsonschema:"电气模式 rs232 / rs485，空表示不改"`
+	TimeoutS      float64 `json:"timeout_s,omitempty" jsonschema:"读超时秒数，0 或不传表示不改；有效值 > 0"`
+	RTSActiveHigh *bool   `json:"rts_active_high,omitempty" jsonschema:"发送期间 RTS 有效电平，不传表示不改"`
+	DelayBeforeMS int     `json:"delay_before_ms,omitempty" jsonschema:"置位后到发送的延时毫秒，0 表示不改"`
+	DelayAfterMS  int     `json:"delay_after_ms,omitempty" jsonschema:"发完到恢复接收的延时毫秒，0 表示不改"`
+	AutoDirection *bool   `json:"auto_direction,omitempty" jsonschema:"是否启用自动方向控制，不传表示不改"`
 }
 
 type ConfigOutput struct {
@@ -236,12 +251,13 @@ type ConfigOutput struct {
 	Settings   Settings  `json:"settings" jsonschema:"生效后的完整参数"`
 	RS485      RS485Info `json:"rs485" jsonschema:"RS485 配置快照"`
 	RolledBack bool      `json:"rolled_back" jsonschema:"修改失败时是否已回滚到原参数"`
+	Note       string    `json:"note,omitempty" jsonschema:"能力差异或降级说明"`
 	Code       string    `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
 	Message    string    `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
 	Hint       string    `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
 }
 
-// ---------- 6. uart_send ----------
+// ---------- 6. uart_send（核心，纯写不等待） ----------
 
 type SendInput struct {
 	Session    string `json:"session" jsonschema:"会话 id，必填"`
@@ -249,60 +265,23 @@ type SendInput struct {
 	Hex        string `json:"hex,omitempty" jsonschema:"十六进制串，可含空格与 0x 前缀；与 text 二选一"`
 	Encoding   string `json:"encoding,omitempty" jsonschema:"文本编码，默认 utf-8"`
 	LineEnding string `json:"line_ending,omitempty" jsonschema:"追加行尾 none/nl/cr/lf/crlf 或自定义；不传则不追加"`
-	WaitMS     *int   `json:"wait_ms,omitempty" jsonschema:"等待响应毫秒数；留空用默认 1000，显式 0 表示不等待响应"`
-	WaitMode   string `json:"wait_mode,omitempty" jsonschema:"等待模式 any / line / until，默认 any"`
-	Until      string `json:"until,omitempty" jsonschema:"until 模式下的分隔符（字符串或 0x 十六进制）"`
 }
 
 type SendOutput struct {
-	OK            bool   `json:"ok" jsonschema:"发送是否成功"`
-	Session       string `json:"session" jsonschema:"会话 id"`
-	SentBytes     int    `json:"sent_bytes" jsonschema:"实际写出字节数（含行尾）"`
-	SentHex       string `json:"sent_hex" jsonschema:"实际写出字节的十六进制"`
-	PayloadBytes  int    `json:"payload_bytes" jsonschema:"调用方原始负载长度"`
-	PayloadHex    string `json:"payload_hex" jsonschema:"调用方原始负载的十六进制"`
-	LineEnding    string `json:"line_ending" jsonschema:"本次使用的行尾说明"`
-	WaitMode      string `json:"wait_mode" jsonschema:"等待模式"`
-	WaitMS        int    `json:"wait_ms" jsonschema:"钳位后的等待毫秒数"`
-	TimedOut      bool   `json:"timed_out" jsonschema:"是否等待超时（不是错误）"`
-	ResponseBytes int    `json:"response_bytes" jsonschema:"响应字节数"`
-	ResponseText  string `json:"response_text,omitempty" jsonschema:"响应文本"`
-	ResponseHex   string `json:"response_hex,omitempty" jsonschema:"响应十六进制"`
-	Code          string `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
-	Message       string `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
-	Hint          string `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
+	OK           bool   `json:"ok" jsonschema:"发送是否成功"`
+	Session      string `json:"session" jsonschema:"会话 id"`
+	SentBytes    int    `json:"sent_bytes" jsonschema:"实际写出字节数（含行尾）"`
+	SentHex      string `json:"sent_hex" jsonschema:"实际写出字节的十六进制"`
+	PayloadBytes int    `json:"payload_bytes" jsonschema:"调用方原始负载长度"`
+	PayloadHex   string `json:"payload_hex" jsonschema:"调用方原始负载的十六进制"`
+	LineEnding   string `json:"line_ending" jsonschema:"本次使用的行尾说明"`
+	TxSeq        int64  `json:"tx_seq" jsonschema:"本次发送在日志中的序号；用 uart_log 的 since_seq 读其后的输出"`
+	Code         string `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
+	Message      string `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
+	Hint         string `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
 }
 
-// ---------- 7. uart_read ----------
-
-type ReadInput struct {
-	Session   string  `json:"session" jsonschema:"会话 id，必填"`
-	DurationS float64 `json:"duration_s,omitempty" jsonschema:"等待数据秒数，0 表示立即返回"`
-	Mode      string  `json:"mode,omitempty" jsonschema:"输出模式 text / hex，默认 text"`
-	Encoding  string  `json:"encoding,omitempty" jsonschema:"文本编码，默认 utf-8"`
-	Errors    string  `json:"errors,omitempty" jsonschema:"解码错误处理 replace / ignore / strict，默认 replace"`
-	Clear     bool    `json:"clear,omitempty" jsonschema:"读之前先清空缓冲"`
-	Save      string  `json:"save,omitempty" jsonschema:"把原始字节保存到此路径"`
-}
-
-type ReadOutput struct {
-	OK            bool   `json:"ok" jsonschema:"读取是否成功"`
-	Session       string `json:"session" jsonschema:"会话 id"`
-	Bytes         int    `json:"bytes" jsonschema:"本次读到的字节数"`
-	Mode          string `json:"mode" jsonschema:"输出模式"`
-	Text          string `json:"text" jsonschema:"文本形式"`
-	Hex           string `json:"hex" jsonschema:"十六进制形式"`
-	TimedOut      bool   `json:"timed_out" jsonschema:"无数据时为 true（不是错误）"`
-	DroppedBytes  int64  `json:"dropped_bytes" jsonschema:"丢弃字节"`
-	BufferedBytes int64  `json:"buffered_bytes" jsonschema:"剩余缓冲字节"`
-	LastSeq       int64  `json:"last_seq" jsonschema:"最后记录序号"`
-	SavedTo       string `json:"saved_to,omitempty" jsonschema:"原始字节保存路径"`
-	Code          string `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
-	Message       string `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
-	Hint          string `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
-}
-
-// ---------- 8. uart_control ----------
+// ---------- 7. uart_control（核心） ----------
 
 type ControlInput struct {
 	Session    string `json:"session" jsonschema:"会话 id，必填"`
@@ -328,43 +307,45 @@ type ControlOutput struct {
 	Hint          string  `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
 }
 
-// ---------- 9. uart_log ----------
+// ---------- 8. uart_log（核心，唯一查询入口） ----------
 
 type LogInput struct {
-	Session    string  `json:"session" jsonschema:"会话 id，必填"`
-	SinceS     float64 `json:"since_s,omitempty" jsonschema:"只取该 epoch 秒之后的记录"`
-	UntilS     float64 `json:"until_s,omitempty" jsonschema:"只取该 epoch 秒之前的记录"`
-	FromSeq    int64   `json:"from_seq,omitempty" jsonschema:"只取序号不小于该值的记录"`
-	Count      int     `json:"count,omitempty" jsonschema:"只取最近 N 条"`
-	MaxRecords int     `json:"max_records,omitempty" jsonschema:"返回记录条数上限"`
-	Grep       string  `json:"grep,omitempty" jsonschema:"只保留包含该子串的记录"`
-	Encoding   string  `json:"encoding,omitempty" jsonschema:"文本编码，默认 utf-8"`
-	Errors     string  `json:"errors,omitempty" jsonschema:"解码错误处理，默认 replace"`
-	Mode       string  `json:"mode,omitempty" jsonschema:"输出模式 text / hex，默认 text"`
+	Session  string  `json:"session" jsonschema:"会话 id，必填"`
+	SinceSeq int64   `json:"since_seq,omitempty" jsonschema:"只取序号不小于该值的行；0 表示不过滤"`
+	Pattern  string  `json:"pattern,omitempty" jsonschema:"RE2 正则；只保留匹配的行"`
+	Invert   bool    `json:"invert,omitempty" jsonschema:"反转 pattern 匹配结果"`
+	Context  int     `json:"context,omitempty" jsonschema:"命中行前后各保留 N 行"`
+	Tail     int     `json:"tail,omitempty" jsonschema:"先只取最近 N 行再过滤"`
+	Limit    int     `json:"limit,omitempty" jsonschema:"最多返回行数，0 表示不限制"`
+	FollowS  float64 `json:"follow_s,omitempty" jsonschema:"无匹配行时等待新行的最长秒数（长轮询）"`
+	Dir      string  `json:"dir,omitempty" jsonschema:"方向过滤 rx / tx，默认 rx"`
+	Mode     string  `json:"mode,omitempty" jsonschema:"输出模式 text / hex，默认 text"`
+	NoEcho   bool    `json:"no_echo,omitempty" jsonschema:"排除与已发送命令行文本相同的终端回显行"`
 }
 
 type LogOutput struct {
-	OK            bool         `json:"ok" jsonschema:"查询是否成功"`
-	Session       string       `json:"session" jsonschema:"会话 id"`
-	Records       []RecordInfo `json:"records" jsonschema:"匹配的记录元数据"`
-	RecordCount   int          `json:"record_count" jsonschema:"返回记录条数"`
-	Bytes         int          `json:"bytes" jsonschema:"拼接后的总字节数"`
-	FirstSeq      *int64       `json:"first_seq,omitempty" jsonschema:"首条记录序号"`
-	LastSeq       *int64       `json:"last_seq,omitempty" jsonschema:"末条记录序号"`
-	Text          string       `json:"text" jsonschema:"拼接文本"`
-	Hex           string       `json:"hex" jsonschema:"拼接十六进制"`
-	SinceS        float64      `json:"since_s,omitempty" jsonschema:"回显过滤条件"`
-	UntilS        float64      `json:"until_s,omitempty" jsonschema:"回显过滤条件"`
-	FromSeq       int64        `json:"from_seq,omitempty" jsonschema:"回显过滤条件"`
-	Grep          string       `json:"grep,omitempty" jsonschema:"回显过滤条件"`
-	DroppedBytes  int64        `json:"dropped_bytes" jsonschema:"丢弃字节"`
-	BufferedBytes int64        `json:"buffered_bytes" jsonschema:"缓冲字节"`
-	Code          string       `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
-	Message       string       `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
-	Hint          string       `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
+	OK             bool       `json:"ok" jsonschema:"查询是否成功"`
+	Session        string     `json:"session" jsonschema:"会话 id"`
+	Lines          []LineInfo `json:"lines" jsonschema:"匹配的行"`
+	LineCount      int        `json:"line_count" jsonschema:"返回行数"`
+	Bytes          int        `json:"bytes" jsonschema:"拼接后的原始字节数"`
+	Text           string     `json:"text" jsonschema:"拼接文本"`
+	Hex            string     `json:"hex" jsonschema:"拼接十六进制"`
+	FirstSeq       *int64     `json:"first_seq,omitempty" jsonschema:"首行序号"`
+	LastSeq        *int64     `json:"last_seq,omitempty" jsonschema:"末行序号"`
+	NextSeq        int64      `json:"next_seq" jsonschema:"当前最后一行序号，可作为下次 since_seq 的基准"`
+	Candidates     int        `json:"candidates" jsonschema:"过滤前的候选行数"`
+	TimedOut       bool       `json:"timed_out" jsonschema:"follow_s 到期仍无匹配行时为 true（不是错误）"`
+	CaptureRaw     string     `json:"capture_raw,omitempty" jsonschema:"原始流落盘路径，可直接 tail -F"`
+	CaptureJsonl   string     `json:"capture_jsonl,omitempty" jsonschema:"结构化行日志落盘路径"`
+	CaptureError   string     `json:"capture_error,omitempty" jsonschema:"采集降级原因，空表示正常"`
+	CaptureDropped int64      `json:"capture_dropped" jsonschema:"未落盘的事件数"`
+	Code           string     `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
+	Message        string     `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
+	Hint           string     `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
 }
 
-// ---------- 10. uart_devices ----------
+// ---------- 9. uart_devices（可选扩展） ----------
 
 type DevicesInput struct {
 	Action  string        `json:"action,omitempty" jsonschema:"list / write，默认 list"`
@@ -382,56 +363,7 @@ type DevicesOutput struct {
 	Hint         string        `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
 }
 
-// ---------- 11. uart_rs485_config ----------
-
-type RS485Input struct {
-	Session       string `json:"session" jsonschema:"会话 id，必填"`
-	Mode          string `json:"mode,omitempty" jsonschema:"留空表示只查询，可选 rs232 / rs485"`
-	RTSActiveHigh *bool  `json:"rts_active_high,omitempty" jsonschema:"发送期间 RTS 有效电平"`
-	DelayBeforeMS int    `json:"delay_before_ms,omitempty" jsonschema:"置位后到发送的延时（毫秒）"`
-	DelayAfterMS  int    `json:"delay_after_ms,omitempty" jsonschema:"发完到恢复接收的延时（毫秒）"`
-	AutoDirection *bool  `json:"auto_direction,omitempty" jsonschema:"是否启用自动方向控制"`
-}
-
-type RS485Output struct {
-	OK            bool   `json:"ok" jsonschema:"操作是否成功"`
-	Session       string `json:"session" jsonschema:"会话 id"`
-	Mode          string `json:"mode" jsonschema:"生效模式"`
-	AutoDirection bool   `json:"auto_direction" jsonschema:"是否自动方向控制"`
-	Backend       string `json:"backend" jsonschema:"方向控制实现"`
-	Capability    string `json:"capability" jsonschema:"full / degraded / unsupported"`
-	RTSActiveHigh bool   `json:"rts_active_high" jsonschema:"RTS 有效电平"`
-	DelayBeforeMS int    `json:"delay_before_ms" jsonschema:"发送前延时（毫秒）"`
-	DelayAfterMS  int    `json:"delay_after_ms" jsonschema:"发送后延时（毫秒）"`
-	Changed       bool   `json:"changed" jsonschema:"是否实际修改"`
-	RolledBack    bool   `json:"rolled_back" jsonschema:"失败时是否已回滚"`
-	Note          string `json:"note,omitempty" jsonschema:"能力差异或降级说明"`
-	Code          string `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
-	Message       string `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
-	Hint          string `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
-}
-
-// ---------- 12. uart_at_presets ----------
-
-type ATPresetsInput struct {
-	Action string  `json:"action,omitempty" jsonschema:"list / get / register，默认 list"`
-	Name   string  `json:"name,omitempty" jsonschema:"get / register 时的预设名"`
-	Preset *Preset `json:"preset,omitempty" jsonschema:"register 时的预设体"`
-}
-
-type ATPresetsOutput struct {
-	OK         bool          `json:"ok" jsonschema:"操作是否成功"`
-	Presets    []PresetEntry `json:"presets" jsonschema:"预设列表"`
-	Count      int           `json:"count" jsonschema:"预设数量"`
-	Source     string        `json:"source" jsonschema:"本次结果来源 config / file / runtime"`
-	Preset     *Preset       `json:"preset,omitempty" jsonschema:"get / register 返回的预设"`
-	Registered bool          `json:"registered" jsonschema:"是否新注册了运行时预设"`
-	Code       string        `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
-	Message    string        `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
-	Hint       string        `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`
-}
-
-// ---------- 13. uart_at_run ----------
+// ---------- 10. uart_at_run（可选扩展） ----------
 
 type ATRunInput struct {
 	Session         string            `json:"session" jsonschema:"会话 id，必填"`
