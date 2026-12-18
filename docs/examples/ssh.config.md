@@ -26,6 +26,7 @@
 | `--config` 用绝对路径 | MCP 子进程工作目录不固定；相对路径落空会**静默回退内置默认值**（别名目录变空，agent 无法选路） |
 | 日志级别放 `env` / `--log-level` | 服务端运行日志只走 stderr，stdout 全部留给 JSON-RPC |
 | `UART_MCP_LOG_DIR` 让交互日志可查 | 不设则只写 stderr，MCP 客户端可能丢弃；详见 §1.3 |
+| `UART_MCP_RPC_LOG=1` 按需临时开启 | 排查「WorkBuddy 到底发了什么报文」时才开，原文含负载；详见 §1.4 |
 
 新配置**不会自动激活**：在连接器管理页右上角的自定义连接器入口点「信任」启用，必要时重开会话。启用后工具清单出现 `mcp__uart-mcp__*`，此后所有串口动作由 WorkBuddy 直接 `tools/call` 发起，**不要写脚本驱动 stdio，也不要借 `ssh-mcp` 等别的通道**。
 
@@ -83,6 +84,22 @@ grep 'tool_call' ~/.uart-mcp/log/uart-mcp.log | tail -20
 落盘由 `UART_MCP_LOG_DIR`（或 `--log-file`）决定；留空只写 stderr，MCP 客户端可能丢弃，需要可查的交互日志就设该目录。设 `UART_MCP_LOG_LEVEL=debug` 会追加 `tool_call_args`，**只按白名单记** `session` / `port` / `since_seq` / `dir` 等元数据，`text` / `hex` / 口令一律不落盘。
 
 交互日志与服务端事件共用 `uart-mcp.log`，**不进 `*.jsonl`**，所以 `uart_log` 查不到、也不该查到。排查「agent 调了哪些工具、哪次报错」用它；排查「板子输出了什么」用 §1.2 的采集文件。
+
+### 1.4 JSON-RPC 2.0 原文日志（排查协议层问题）
+
+`tool_call` 只有元数据。要确认 WorkBuddy 到底发了什么报文，按需**临时**开启原文日志（默认关闭）：在 `mcp.json` 的 `env` 加 `"UART_MCP_RPC_LOG": "1"`，或给 `serve` 加 `--rpc-log`，然后重开会话。
+
+```sh
+grep '"name":"uart_send"' ~/.uart-mcp/log/jsonrpc.rx.jsonl
+tail -F ~/.uart-mcp/log/jsonrpc.tx.jsonl
+```
+
+| 文件 | 内容 |
+|---|---|
+| `~/.uart-mcp/log/jsonrpc.rx.jsonl` | 客户端→服务端：握手、通知、`tools/call` 请求原文 |
+| `~/.uart-mcp/log/jsonrpc.tx.jsonl` | 服务端→客户端：响应原文；每行与 stdout 上的 JSON-RPC 帧字节一致 |
+
+每行一条裸 JSON-RPC 2.0 报文（`grep` / `jq` 直接可用）；分片会先组回完整帧，不截断、不脱敏。**原文含 `text` / `hex`，登录时可能含账户口令**：开启时打 `rpc_log_sensitive` warn，目录 0700 / 文件 0600，排障结束即删文件。目录默认跟随 `UART_MCP_LOG_DIR`，可用 `UART_MCP_RPC_LOG_DIR` / `--rpc-log-dir` 改；`--http` 模式不落原文并告警。
 
 ---
 

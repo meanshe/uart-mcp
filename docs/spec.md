@@ -1,6 +1,7 @@
 # uart-mcp 技术规范（Spec）
 
-> 版本 v3.0 ｜ 2026-12-18 ｜ 状态：多串口别名 + 双工采集模型已实现
+> 版本 v3.1 ｜ 2026-12-19 ｜ 状态：多串口别名 + 双工采集模型已实现
+> v3.1 变更：新增默认关闭的 JSON-RPC 2.0 原文日志（`jsonrpc.rx.jsonl` / `jsonrpc.tx.jsonl`），与脱敏交互日志、串口采集日志三通道分离。
 > v3.0 变更：配置精简为 `[port.<别名>]` 端口声明；别名即会话 id，agent 按 description 选串口；修复带前缀配置键被忽略的缺陷。
 > v2.0 变更：工具 13 → 10（8 核心 + 2 可选扩展）；取消消费型读，改为追加日志 + seq 游标；串口数据实时落盘。
 > 本文件是 uart-mcp 的**唯一事实来源**：目录结构、MCP 工具契约、错误码、配置字段、构建矩阵与验收口径均以本文为准。
@@ -88,7 +89,7 @@ uart-mcp/
     │   │   └── platform_windows.go   kernel32 DCB + RTS 翻转降级
     │   ├── at/         预设、匹配、重试、结果解析
     │   ├── tools/      10 个纯业务 Handler，不 import SDK
-    │   ├── mcp/        framework.go —— 唯一 import MCP SDK 的文件
+    │   ├── mcp/        framework.go 工具注册 / tool_call 交互日志；rpclog.go JSON-RPC 原文旁路（SDK 依赖集中层）
     │   └── cli/        cobra 根命令 / serve / version / token
     └── tests/          单元测试 + 进程内端到端 + stdout 纯净断言
 ```
@@ -195,6 +196,8 @@ description = 示例串口，未接入时 uart_ports 标记 present=false
 | `UART_MCP_AT_PRESET_FILE` | 空 | 独立预设文件；留空只读配置内 `[at.preset.*]` 段 |
 | `UART_MCP_LOG_LEVEL` | info | debug/info/warn/error，可由 `--log-level` 覆盖 |
 | `UART_MCP_LOG_DIR` | 空 | **服务端运行日志**落盘目录（生成 `uart-mcp.log`，目录 0700）；留空只写 stderr。`--log-file` 优先 |
+| `UART_MCP_RPC_LOG` | 0 | 置 1 落盘 **JSON-RPC 2.0 报文原文**（stdio NDJSON 双向逐帧）；原文可含 `text` / 口令，仅本地排障开启，可用 `--rpc-log` 打开 |
+| `UART_MCP_RPC_LOG_DIR` | 跟随运行日志目录 | 原文日志目录（0700 / 文件 0600）；优先级 `--rpc-log-dir` > 本变量 > `--log-file` 所在目录 > `UART_MCP_LOG_DIR` > `~/.uart-mcp/log` |
 | `UART_MCP_CAPTURE_ENABLED` | 1 | 串口数据实时采集旁路开关；置 0 只保留内存日志 |
 | `UART_MCP_CAPTURE_DIR` | `~/.uart-mcp/capture` | **串口数据日志**目录（0700），必须避开安装态（安装态禁本地数据文件） |
 | `UART_MCP_CAPTURE_MAX_BYTES` | 67108864 | raw 文件轮转阈值（字节），轮转后用 `tail -F` 而非 `tail -f` |
@@ -534,12 +537,12 @@ struct serial_rs485 {
 
 ## 11. 日志
 
-> 两类日志文件互不混淆：`UART_MCP_LOG_DIR` 落的是**服务端运行日志**（stderr 结构化，工具交互日志也在此通道）；`UART_MCP_CAPTURE_DIR` 落的是**串口数据日志**（`*.raw` / `*.jsonl`），供 `tail -F` 与 `uart_log` 使用。
+> 三类日志互不混淆：`UART_MCP_LOG_DIR` 落**服务端运行日志**（stderr 结构化，`tool_call` 交互日志同通道）；`UART_MCP_CAPTURE_DIR` 落**串口数据日志**（`*.raw` / `*.jsonl`，供 `tail -F` 与 `uart_log`）；`UART_MCP_RPC_LOG` 开启后落 **JSON-RPC 2.0 报文原文**（§11.1）。
 
 - 只写 **stderr**；stdio 模式下 **stdout 绝不写日志**（stdout 被 JSON-RPC 独占，任何非协议帧都会破坏握手）。
 - 格式：`<RFC3339 UTC> [LEVEL] <event> k1=v1 k2=v2 ...`，级别 `debug/info/warn/error`。
 - 默认 `info`：只记元数据（`session` / `port` / 方向 / 长度 / 耗时 / 错误码）。
-- `debug` 才记原始帧，并按 `UART_MCP_MAX_LOG_FRAME_BYTES`（默认 512）截断；绝不记 token / 凭据。
+- `debug` 只追加白名单参数摘要；结构化运行日志绝不记 token / 凭据，也不记协议报文原文。报文原文另走 §11.1 的独立通道（默认关闭、完整不截断）。`UART_MCP_MAX_LOG_FRAME_BYTES` 为历史遗留键，不参与截断任何通道。
 - 关键流程必须有日志：`open` 失败、参数校验失败、RS485 方向切换与回滚、AT 超时/重试/错误码、会话回收、HTTP 监听与 token 路径。
 - **工具交互日志**：`register` 统一包装，每次 `tools/call` 完成必记一行 `[INFO] tool_call tool=<name> ok=<bool> elapsed_ms=<n>`，失败额外带 `code=<业务错误码>`；10 个工具全覆盖，不新增工具、不写 stdout。
 - `UART_MCP_LOG_LEVEL=debug` 时追加 `[DEBUG] tool_call_args`，按**白名单**只记 `session` / `port` / `since_seq` / `dir` / `follow_s` 等非敏感元数据（字典序、单值截断 64 字符）；`text` / `hex` / `cmd` / `until` / token 一律不记，避免口令与串口负载落盘。
@@ -547,20 +550,29 @@ struct serial_rs485 {
 - `--log-level` 覆盖配置文件；**非法级别显式报错**（参考实现 `logx.Init` 静默忽略，此处修复）。
 - `--log-file` 可选；落盘与 pid/token 文件分离。替换输出目标时关闭上一个 `SetFile` 打开的文件句柄（否则 Windows 上日志文件无法删除/轮转）。
 
+### 11.1 JSON-RPC 2.0 原文日志（v3.1，自检第 3 项）
+
+- **默认关闭**：`UART_MCP_RPC_LOG=1` / `serve --rpc-log` 才开启。原文含 `tools/call` 的 `text` / `hex`，真机登录时可能含账户口令，故开启瞬间必打 `rpc_log_sensitive` warn；只在本地排障期间开启，用完删除文件。
+- **原文定义**：在 stdio 的 `os.Stdin` / `os.Stdout` 字节流上做只读旁路（`internal/mcp/rpclog.go`），按 `\n` 组帧，**逐字节原样**落盘，不重新序列化、不加 `read:` / `write:` 前缀、不截断、不脱敏。每行一帧裸 JSON-RPC 2.0 报文，可直接 `grep` / `jq`；跨任意分片的半行会先合并再落盘（16 MiB 上限保护，`rpc_log_frame_oversize` 告警）。
+- **文件**：`<rpc_log_dir>/jsonrpc.rx.jsonl`（客户端→服务端：握手、通知、`tools/call` 请求）与 `jsonrpc.tx.jsonl`（服务端→客户端：响应、通知）。目录 0700、文件 0600，追加打开；落盘失败只告警并计 `rpc_log_dropped`，绝不阻塞 MCP 传输。
+- **stdout 纯净**：旁路不写 stdout、不额外起 stdin 读者，`jsonrpc.tx.jsonl` 的行与 stdout 上的 JSON-RPC 帧字节一致。
+- **边界**：HTTP（Streamable HTTP）模式不落原文，开启时打 `rpc_log_http_unsupported` warn（不静默假装成功）。原文文件不轮转、不进采集目录，也**不能**被 `uart_log` 查到。
+- 查询：`grep '"name":"uart_send"' ~/.uart-mcp/log/jsonrpc.rx.jsonl`、`tail -F ~/.uart-mcp/log/jsonrpc.tx.jsonl`。
+
 ---
 
 ## 12. 传输层
 
 | 模式 | 启动 | 说明 |
 |---|---|---|
-| stdio（默认） | `uart_mcp serve` 或直接运行无子命令 | `srv.Run(ctx, &sdk.StdioTransport{})`；**stdin 只能有一个读者**，不得另起 goroutine 读 stdin |
+| stdio（默认） | `uart_mcp serve` 或直接运行无子命令 | `srv.Run(ctx, &sdk.StdioTransport{})`；开启原文日志时改为 `srv.Run(ctx, NewRPCLogStdioTransport(logger))`（`sdk.IOTransport` + 只读旁路）；**stdin 只能有一个读者**，不得另起 goroutine 读 stdin |
 | Streamable HTTP | `uart_mcp serve --http` | `sdk.NewStreamableHTTPHandler(...)` + Bearer token 中间件；默认 `127.0.0.1:8767` |
 
 - token 来源优先级：`--token-file` > `UART_MCP_TOKEN_FILE` > `~/.config/uart-mcp/token`；文件权限 0600、父目录 0700；不存在时 HTTP 模式自动生成并打印路径。
 - `--no-auth` 仅限隔离网络，启动时必须打 warn 日志。
 - 配置文件中**不写 token 明文**（参考 Python 版 `SERIAL_AUTH_TOKEN` 的做法不复制）。
 
-CLI flag：`--config`、`--log-level`（全局）；`serve`：`--http`、`--addr`、`--token-file`、`--pid-file`、`--log-file`、`--no-auth`、`--session-timeout`。子命令：`version`、`token`、`serve`。
+CLI flag：`--config`、`--log-level`（全局）；`serve`：`--http`、`--addr`、`--token-file`、`--pid-file`、`--log-file`、`--rpc-log`、`--rpc-log-dir`、`--no-auth`、`--session-timeout`。子命令：`version`、`token`、`serve`。
 
 ---
 
@@ -670,6 +682,13 @@ UTF-8 无 BOM、纯 LF、首行精确 `#!/usr/bin/env bash`、第二行注释说
 - [ ] `TestSelfCheck_ToolInteractionLog`：每次 `tools/call` 落一行 `tool_call`，成功带 `ok=true`、失败带 `ok=false code=<码>`，均带 `elapsed_ms`
 - [ ] `debug` 级 `tool_call_args` 只含白名单元数据；`text` / 口令哨兵串不出现在交互日志
 - [ ] 交互日志不混入串口 RX 内容，采集文件不含 `tool_call` 事件；`SetFile` 替换输出后旧文件句柄已关闭
+
+### W3.4 JSON-RPC 2.0 原文日志（自检第 3 项）
+
+- [ ] `TestSelfCheck_JSONRPCOriginalLog`：握手（`server/discover`）、`tools/call` 请求在 `jsonrpc.rx.jsonl`，响应在 `jsonrpc.tx.jsonl`，每行都是带 `jsonrpc=2.0` 的裸原文
+- [ ] 7 字节分片写出仍组回完整一帧，`text` 负载逐字保留；`TestFrameTapReassemblesChunks` 覆盖 CRLF 与分片
+- [ ] 响应 id 与请求 id 对应；`uart-mcp.log` 不含哨兵串与 `"jsonrpc":"2.0"` 帧，原文日志不含 `[INFO] tool_call` 事件
+- [ ] 真实进程冒烟：`serve --rpc-log` 下 stdout 只有 JSON-RPC 帧，且 `jsonrpc.tx.jsonl` 的行与 stdout 帧字节一致
 
 ### W4 投放与打包
 

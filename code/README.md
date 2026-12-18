@@ -49,10 +49,14 @@ make build            # 或 ./build.sh（会跑门禁并出 6 份 + 投放）
 | `--token-file` | serve | `~/.config/uart-mcp/token` | Bearer token 文件（0600），不存在时自动生成 |
 | `--pid-file` | serve | 空 | 写 PID 文件 |
 | `--log-file` | serve | 空 | 日志追加落盘（默认只写 stderr） |
+| `--rpc-log` | serve | false | 落盘 JSON-RPC 2.0 原文（默认关闭；原文可能含凭据） |
+| `--rpc-log-dir` | serve | 跟随运行日志目录 | 原文日志目录（0700 / 0600） |
 | `--no-auth` | serve | false | 关闭鉴权，仅限隔离网络 |
 | `--session-timeout` | serve | 0 | HTTP 侧会话空闲回收时间 |
 
 子命令：`version`（`--short`）、`token`（`--show`）、`serve`。根命令不带子命令时默认 `serve`。
+
+原文日志用法：`./bin/uart_mcp serve --rpc-log --rpc-log-dir ~/.uart-mcp/log`，之后 `grep '"name":"uart_send"' ~/.uart-mcp/log/jsonrpc.rx.jsonl`、`tail -F ~/.uart-mcp/log/jsonrpc.tx.jsonl`。
 
 ## 4. MCP 工具（10 个：8 核心 + 2 可选扩展）
 
@@ -139,14 +143,17 @@ make build && make check && make race
 | 端到端 | `tests/integration_test.go` | SDK InMemoryTransport：10 工具注册、双工契约断言、成功/错误边界、负载校验、日志级别 |
 | 端到端 | `tests/duplex_selfcheck_test.go` | `uart_send` 后按 `tx_seq+1` 抓跨 12B 分片的完整 RX 行、no_echo、follow_s、只读不消费 |
 | 端到端 | `tests/tool_log_selfcheck_test.go` | 每次 `tools/call` 的交互日志留痕、白名单脱敏、与采集日志隔离 |
+| 端到端 | `tests/rpc_log_selfcheck_test.go` | JSON-RPC 2.0 收发原文逐帧落盘、7B 分片组帧、与交互/采集日志隔离 |
+| 单元 | `internal/mcp/rpclog_test.go` | 原文旁路的跨分片 / CRLF 组帧、空行跳过 |
 
 全部自检**不依赖真实串口硬件**。
 
 ## 10. 安全边界
 
 - stdout 在 stdio 模式下**绝不写日志**（只写 JSON-RPC 帧）；日志一律 stderr。
-- `info` 只记元数据（session / port / 长度 / 耗时 / 错误码），`debug` 才记原始帧且按 512 字节截断。
+- `info` 只记元数据（session / port / 长度 / 耗时 / 错误码），`debug` 只追加白名单参数摘要；结构化运行日志绝不记 token / 凭据。
 - 每次 `tools/call` 记一行 `tool_call`（info）；`debug` 的参数摘要走白名单，`text` / `hex` / 口令不落盘；交互日志在 `uart-mcp.log`，不进采集的 `*.jsonl`。
+- `UART_MCP_RPC_LOG=1` / `--rpc-log` 才落 JSON-RPC 2.0 报文原文（`jsonrpc.rx.jsonl` / `jsonrpc.tx.jsonl`，完整不截断、不脱敏）；原文可能含口令，只在本地排障开启、用完删除，开启时打 `rpc_log_sensitive` warn。HTTP 模式不落原文并打 `rpc_log_http_unsupported` warn。
 - 配置文件与日志**不含 token 明文**；token 文件权限 0600、父目录 0700。
 - HTTP 默认只绑 `127.0.0.1`；`--no-auth` 会打 warn 日志。
 - 包内 `.sh` 遵守 `编译规范.md §5.1`：UTF-8 无 BOM、纯 LF、`set -euo pipefail`、仅 bash+coreutils、0755。
