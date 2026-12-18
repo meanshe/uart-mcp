@@ -76,6 +76,10 @@ type Config struct {
 	MCPPort     int
 	TokenFile   string
 
+	// RPCLogEnabled / RPCLogDir 控制 JSON-RPC 2.0 原文落盘（默认关闭）。
+	RPCLogEnabled bool
+	RPCLogDir     string
+
 	// Path 是实际命中的配置文件路径；空表示全部走内置默认。
 	Path    string
 	Ports   map[string]PortDef
@@ -208,11 +212,13 @@ func Load(path string) (*Config, error) {
 	str("AT_PRESET_FILE", &c.ATPresetFile)
 	str("LOG_LEVEL", &c.LogLevel)
 	str("LOG_DIR", &c.LogDir)
+	str("RPC_LOG_DIR", &c.RPCLogDir)
 	str("MCP_BIND", &c.MCPBind)
 	str("TOKEN_FILE", &c.TokenFile)
 	str("CAPTURE_DIR", &c.CaptureDir)
 	boolean("RS485_RTS_ACTIVE_HIGH", &c.RS485RTSActiveHi)
 	boolean("CAPTURE_ENABLED", &c.CaptureEnabled)
+	boolean("RPC_LOG", &c.RPCLogEnabled)
 
 	for _, item := range []struct {
 		key string
