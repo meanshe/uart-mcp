@@ -137,6 +137,8 @@ make build && make check && make race
 | 单元 | `internal/at/at_test.go` | mock 后端的 OK / ERROR / `+CME ERROR: 3` / 超时 / 重试 / 捕获 / 预设 |
 | 单元 | `internal/mcperrors/errors_test.go` | 26 码唯一性、五段渲染、截断 |
 | 端到端 | `tests/integration_test.go` | SDK InMemoryTransport：10 工具注册、双工契约断言、成功/错误边界、负载校验、日志级别 |
+| 端到端 | `tests/duplex_selfcheck_test.go` | `uart_send` 后按 `tx_seq+1` 抓跨 12B 分片的完整 RX 行、no_echo、follow_s、只读不消费 |
+| 端到端 | `tests/tool_log_selfcheck_test.go` | 每次 `tools/call` 的交互日志留痕、白名单脱敏、与采集日志隔离 |
 
 全部自检**不依赖真实串口硬件**。
 
@@ -144,6 +146,7 @@ make build && make check && make race
 
 - stdout 在 stdio 模式下**绝不写日志**（只写 JSON-RPC 帧）；日志一律 stderr。
 - `info` 只记元数据（session / port / 长度 / 耗时 / 错误码），`debug` 才记原始帧且按 512 字节截断。
+- 每次 `tools/call` 记一行 `tool_call`（info）；`debug` 的参数摘要走白名单，`text` / `hex` / 口令不落盘；交互日志在 `uart-mcp.log`，不进采集的 `*.jsonl`。
 - 配置文件与日志**不含 token 明文**；token 文件权限 0600、父目录 0700。
 - HTTP 默认只绑 `127.0.0.1`；`--no-auth` 会打 warn 日志。
 - 包内 `.sh` 遵守 `编译规范.md §5.1`：UTF-8 无 BOM、纯 LF、`set -euo pipefail`、仅 bash+coreutils、0755。

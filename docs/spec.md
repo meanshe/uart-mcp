@@ -534,15 +534,18 @@ struct serial_rs485 {
 
 ## 11. 日志
 
-> 两类日志互不混淆：`UART_MCP_LOG_DIR` 落的是**服务端运行日志**（stderr 结构化）；`UART_MCP_CAPTURE_DIR` 落的是**串口数据日志**（`*.raw` / `*.jsonl`），供 `tail -F` 与 `uart_log` 使用。
+> 两类日志文件互不混淆：`UART_MCP_LOG_DIR` 落的是**服务端运行日志**（stderr 结构化，工具交互日志也在此通道）；`UART_MCP_CAPTURE_DIR` 落的是**串口数据日志**（`*.raw` / `*.jsonl`），供 `tail -F` 与 `uart_log` 使用。
 
 - 只写 **stderr**；stdio 模式下 **stdout 绝不写日志**（stdout 被 JSON-RPC 独占，任何非协议帧都会破坏握手）。
 - 格式：`<RFC3339 UTC> [LEVEL] <event> k1=v1 k2=v2 ...`，级别 `debug/info/warn/error`。
 - 默认 `info`：只记元数据（`session` / `port` / 方向 / 长度 / 耗时 / 错误码）。
 - `debug` 才记原始帧，并按 `UART_MCP_MAX_LOG_FRAME_BYTES`（默认 512）截断；绝不记 token / 凭据。
 - 关键流程必须有日志：`open` 失败、参数校验失败、RS485 方向切换与回滚、AT 超时/重试/错误码、会话回收、HTTP 监听与 token 路径。
+- **工具交互日志**：`register` 统一包装，每次 `tools/call` 完成必记一行 `[INFO] tool_call tool=<name> ok=<bool> elapsed_ms=<n>`，失败额外带 `code=<业务错误码>`；10 个工具全覆盖，不新增工具、不写 stdout。
+- `UART_MCP_LOG_LEVEL=debug` 时追加 `[DEBUG] tool_call_args`，按**白名单**只记 `session` / `port` / `since_seq` / `dir` / `follow_s` 等非敏感元数据（字典序、单值截断 64 字符）；`text` / `hex` / `cmd` / `until` / token 一律不记，避免口令与串口负载落盘。
+- 查询方式：`tail -F <UART_MCP_LOG_DIR>/uart-mcp.log` 或 `grep 'tool_call' <...>/uart-mcp.log`；这是运行日志事件，不进入 `*.jsonl`，故 `uart_log` 查不到也不应查到。
 - `--log-level` 覆盖配置文件；**非法级别显式报错**（参考实现 `logx.Init` 静默忽略，此处修复）。
-- `--log-file` 可选；落盘与 pid/token 文件分离。
+- `--log-file` 可选；落盘与 pid/token 文件分离。替换输出目标时关闭上一个 `SetFile` 打开的文件句柄（否则 Windows 上日志文件无法删除/轮转）。
 
 ---
 
@@ -661,6 +664,12 @@ UTF-8 无 BOM、纯 LF、首行精确 `#!/usr/bin/env bash`、第二行注释说
 - [ ] 别名即 `session`：`uart_send {session: <别名>}` 未打开时返回 `SESSION_NOT_FOUND`
 - [ ] `uart_devices {action:"write"}` 被明确拒绝并指向配置段
 - [ ] 不同别名的会话、seq 游标、采集文件互相独立（无 `ports.json` / `PORTS_FILE`）
+
+### W3.3 工具交互日志（自检第 1 项）
+
+- [ ] `TestSelfCheck_ToolInteractionLog`：每次 `tools/call` 落一行 `tool_call`，成功带 `ok=true`、失败带 `ok=false code=<码>`，均带 `elapsed_ms`
+- [ ] `debug` 级 `tool_call_args` 只含白名单元数据；`text` / 口令哨兵串不出现在交互日志
+- [ ] 交互日志不混入串口 RX 内容，采集文件不含 `tool_call` 事件；`SetFile` 替换输出后旧文件句柄已关闭
 
 ### W4 投放与打包
 

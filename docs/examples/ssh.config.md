@@ -16,7 +16,7 @@
 "uart-mcp": {
   "command": "E:/meanshe/arm-devtool-mcp/arm-devtool/tools/mcp/packages/uart-mcp/bin/win-amd64/uart_mcp.exe",
   "args": ["serve", "--config", "E:/meanshe/arm-devtool-mcp/arm-devtool/tools/mcp/packages/uart-mcp/config/uart-mcp.conf"],
-  "env": { "UART_MCP_LOG_LEVEL": "info" }
+  "env": { "UART_MCP_LOG_LEVEL": "info", "UART_MCP_LOG_DIR": "~/.uart-mcp/log" }
 }
 ```
 
@@ -25,6 +25,7 @@
 | `command` 用实体二进制，不用 `tools/mcp/bin/win-amd64/` 软链 | 避免 Windows 宿主对 symlink 的解析差异；Linux 宿主换 `bin/linux-amd64/uart_mcp` 并去掉 `.exe` |
 | `--config` 用绝对路径 | MCP 子进程工作目录不固定；相对路径落空会**静默回退内置默认值**（别名目录变空，agent 无法选路） |
 | 日志级别放 `env` / `--log-level` | 服务端运行日志只走 stderr，stdout 全部留给 JSON-RPC |
+| `UART_MCP_LOG_DIR` 让交互日志可查 | 不设则只写 stderr，MCP 客户端可能丢弃；详见 §1.3 |
 
 新配置**不会自动激活**：在连接器管理页右上角的自定义连接器入口点「信任」启用，必要时重开会话。启用后工具清单出现 `mcp__uart-mcp__*`，此后所有串口动作由 WorkBuddy 直接 `tools/call` 发起，**不要写脚本驱动 stdio，也不要借 `ssh-mcp` 等别的通道**。
 
@@ -64,6 +65,24 @@ description = 示例串口，改成实际端口后启用
 | `~/.uart-mcp/capture/console-COM13.jsonl` | 每行 `seq/t/dir/len/text` | `grep -nE` / `jq`，与 `uart_log` 同一份数据 |
 
 文件名的前缀是会话 id（别名），多路串口天然分开。目录由 `UART_MCP_CAPTURE_DIR` 配置（默认家目录，**必须避开安装态**），权限 0700/0600；`CAPTURE_MAX_BYTES` 触发轮转后用 `tail -F`（跟文件名）而非 `tail -f`。长期观察请设 `UART_MCP_SESSION_TTL_S=0`，否则空闲回收会关掉会话、停止采集。
+
+### 1.3 工具交互日志（与串口数据日志分开）
+
+每次 `tools/call` 完成，服务端在**运行日志通道**写一行 `tool_call`，可用 `tail -F` / `grep` 查：
+
+```sh
+tail -F ~/.uart-mcp/log/uart-mcp.log
+grep 'tool_call' ~/.uart-mcp/log/uart-mcp.log | tail -20
+```
+
+```text
+2026-12-18T16:48:59Z [INFO] tool_call tool=uart_send ok=true elapsed_ms=0
+2026-12-18T16:48:59Z [INFO] tool_call tool=uart_log ok=false code=INVALID_ARG elapsed_ms=0
+```
+
+落盘由 `UART_MCP_LOG_DIR`（或 `--log-file`）决定；留空只写 stderr，MCP 客户端可能丢弃，需要可查的交互日志就设该目录。设 `UART_MCP_LOG_LEVEL=debug` 会追加 `tool_call_args`，**只按白名单记** `session` / `port` / `since_seq` / `dir` 等元数据，`text` / `hex` / 口令一律不落盘。
+
+交互日志与服务端事件共用 `uart-mcp.log`，**不进 `*.jsonl`**，所以 `uart_log` 查不到、也不该查到。排查「agent 调了哪些工具、哪次报错」用它；排查「板子输出了什么」用 §1.2 的采集文件。
 
 ---
 

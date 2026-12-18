@@ -1,10 +1,11 @@
 {
   "mcpServers": {
     "uart-mcp": {
-      "command": "E:\\meanshe\\arm-devtool-mcp\\arm-devtool\\tools\\mcp\\bin\\win-amd64\\uart_mcp.exe",
+      "command": "E:\\meanshe\\arm-devtool-mcp\\arm-devtool\\tools\\mcp\\packages\\uart-mcp\\bin\\win-amd64\\uart_mcp.exe",
       "args": ["serve", "--config", "E:\\meanshe\\arm-devtool-mcp\\arm-devtool\\tools\\mcp\\packages\\uart-mcp\\config\\uart-mcp.conf"],
       "env": {
-        "UART_MCP_LOG_LEVEL": "info"
+        "UART_MCP_LOG_LEVEL": "info",
+        "UART_MCP_LOG_DIR": "~/.uart-mcp/log"
       }
     }
   }
