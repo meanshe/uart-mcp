@@ -6,10 +6,15 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/meanshe/uart-mcp/internal/contracts"
+	"github.com/meanshe/uart-mcp/internal/logx"
 	"github.com/meanshe/uart-mcp/internal/mcperrors"
 	"github.com/meanshe/uart-mcp/internal/tools"
 	"github.com/meanshe/uart-mcp/internal/version"
@@ -82,8 +87,10 @@ func register[In any, Out any](
 	out Out,
 ) {
 	sdk.AddTool(srv, &sdk.Tool{Name: name, Description: desc},
-		func(ctx context.Context, req *sdk.CallToolRequest, input In) (*sdk.CallToolResult, Out, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, input In) (*sdk.CallToolResult, Out, error) {
+			start := time.Now()
 			o, err := h(ctx, rt, input)
+			logToolCall(name, time.Since(start), err, input)
 			if err != nil {
 				// SDK 把 err 转成 IsError=true 文本块；错误五要素都在 err.Error() 里。
 				// 注意：此时 SDK 不填 StructuredContent，故 Output 里的
@@ -92,6 +99,65 @@ func register[In any, Out any](
 			}
 			return nil, o, nil
 		})
+}
+
+// toolArgWhitelist 是允许进入交互日志的非敏感元数据白名单。
+// 采用白名单而非排除名单：text / hex / cmd / until / token 等负载字段默认不记，
+// 避免把口令或串口里的敏感内容写进服务端日志。
+var toolArgWhitelist = map[string]bool{
+	"session": true, "port": true, "alias": true, "action": true,
+	"mode": true, "dir": true, "since_seq": true, "limit": true,
+	"tail": true, "context": true, "follow_s": true, "no_echo": true,
+	"invert": true, "all": true, "baudrate": true, "line_ending": true,
+	"preset": true,
+}
+
+// logToolCall 是唯一的工具交互日志出口：每次 tools/call 记一行 tool_call（info），
+// debug 级额外记 tool_call_args（白名单参数摘要）。只写 logx 的 stderr / --log-file
+// / UART_MCP_LOG_DIR 通道，绝不写 stdout，也不混入串口数据日志 *.raw / *.jsonl。
+func logToolCall(name string, elapsed time.Duration, err error, input any) {
+	if err != nil {
+		logx.Info("tool_call", "tool", name, "ok", false,
+			"code", mcperrors.From(err).Code, "elapsed_ms", elapsed.Milliseconds())
+	} else {
+		logx.Info("tool_call", "tool", name, "ok", true,
+			"elapsed_ms", elapsed.Milliseconds())
+	}
+	if logx.Level() != "debug" {
+		return
+	}
+	if kv := safeToolArgs(input); len(kv) > 0 {
+		logx.Debug("tool_call_args", append([]any{"tool", name}, kv...)...)
+	}
+}
+
+// safeToolArgs 把入参按 JSON tag 展开，只保留白名单键并按字典序输出，
+// 单个值截断 64 字符，保证 k=v 格式不被空白或超长值破坏。
+func safeToolArgs(input any) []any {
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if toolArgWhitelist[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	kv := make([]any, 0, 2*len(keys))
+	for _, k := range keys {
+		v := fmt.Sprintf("%v", m[k])
+		if len(v) > 64 {
+			v = v[:64] + "..."
+		}
+		kv = append(kv, k, v)
+	}
+	return kv
 }
 
 // DescribeError 把任意错误渲染为带五要素的业务错误，供框架层与测试断言复用。
