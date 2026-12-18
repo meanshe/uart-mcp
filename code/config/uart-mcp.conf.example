@@ -1,103 +1,20 @@
-# uart-mcp 配置样例
-#
-# 复制为 uart-mcp.conf 后按需修改：
-#   cp config/uart-mcp.conf.example config/uart-mcp.conf
-#
-# 优先级：进程环境变量 > 本文件 > 内置默认值。
-# 语法：KEY=value，支持 # 行注释、export 前缀、${VAR} 展开、[段名]。
-# 注意：解析器不剥行内注释，值后面不要写 "# xxx"。
-# 所有键统一 UART_MCP_ 前缀，避免与宿主机同名变量冲突。
+# uart-mcp 配置：只声明要用的串口，其余全部走内置默认。
+# 优先级：环境变量 > 本文件 > 内置默认；支持 ${VAR} 展开、# 行注释。
+# 每个 [port.<别名>] 是一路串口；别名即会话 id，agent 按 description 判断用途。
+# 段内可选项：bytesize / parity / stopbits / flow_control / mode / timeout_s / note。
 
-# ---- 默认串口参数（8N1） ----
-# 留空表示不预置默认端口，每次 uart_open 都要显式指定。
-UART_MCP_DEFAULT_PORT=
-# 支持 1200 … 921600 / 1500000；1500000 为 ARM SoC 调试串口常用速率，需驱动支持。
-UART_MCP_DEFAULT_BAUDRATE=115200
-UART_MCP_DEFAULT_BYTESIZE=8
-UART_MCP_DEFAULT_PARITY=N
-UART_MCP_DEFAULT_STOPBITS=1
-# none | xonxoff | rtscts | dsrdtr
-UART_MCP_FLOW_CONTROL=none
+[port.console]
+port = COM13
+baudrate = 1500000
+description = FriendlyWrt 板卡调试串口 CH340，登录 console
 
-# ---- 超时 ----
-UART_MCP_READ_TIMEOUT_S=1
-UART_MCP_DEFAULT_WAIT_MS=1000
-UART_MCP_MAX_READ_S=60
-UART_MCP_MAX_WAIT_MS=30000
+[port.mcu]
+port = COM99
+baudrate = 115200
+description = 示例串口，改成实际端口后启用；未接入时 uart_ports 会标记 present=false
 
-# ---- 追加日志与会话 ----
-UART_MCP_MAX_LOG_LINES=4096
-UART_MCP_MAX_SESSIONS=16
-# 长期挂着 tail -F 观察 console 时设为 0，避免空闲回收关掉会话
-UART_MCP_SESSION_TTL_S=900
-UART_MCP_REAPER_INTERVAL_S=15
-UART_MCP_HISTORY_SIZE=20
-
-# ---- 串口数据实时采集（旁路，不影响串口会话） ----
-# 留空用 ~/.uart-mcp/capture；目录必须避开安装态
-UART_MCP_CAPTURE_ENABLED=1
-UART_MCP_CAPTURE_DIR=
-UART_MCP_CAPTURE_MAX_BYTES=67108864
-UART_MCP_CAPTURE_RETENTION=3
-UART_MCP_CAPTURE_QUEUE_SIZE=1024
-
-# ---- 电气模式与 RS485 半双工方向控制 ----
-# rs232 | rs485
-UART_MCP_MODE=rs232
-# 发送期间 RTS/DE 的有效电平（对应 SER_RS485_RTS_ON_SEND 极性）
-UART_MCP_RS485_RTS_ACTIVE_HIGH=1
-# 延时单位是毫秒，与 Linux struct serial_rs485 一致；0 表示取内核默认。
-# 实际值必须来自 SoC TRM 或厂商标定，并用示波器实测，不要填猜测值。
-UART_MCP_RS485_DELAY_BEFORE_MS=0
-UART_MCP_RS485_DELAY_AFTER_MS=0
-
-# ---- AT 指令默认值 ----
-UART_MCP_AT_DEFAULT_TIMEOUT_MS=1000
-UART_MCP_AT_DEFAULT_RETRIES=0
-UART_MCP_AT_RETRY_INTERVAL_MS=200
-# 独立预设文件（同为 .conf 段格式）；留空则只读本文件的 [at.preset.*] 段
-UART_MCP_AT_PRESET_FILE=
-
-# ---- 端口别名登记 ----
-# 留空则用 config/ports.json
-UART_MCP_PORTS_FILE=
-
-# ---- 日志 ----
-# debug | info | warn | error；日志一律写 stderr，stdout 只走 MCP 协议
-UART_MCP_LOG_LEVEL=info
-UART_MCP_LOG_DIR=
-# debug 级别下原始帧的截断上限（字节）
-UART_MCP_MAX_LOG_FRAME_BYTES=512
-
-# ---- HTTP 传输（常驻模式） ----
-UART_MCP_MCP_BIND=127.0.0.1
-UART_MCP_MCP_PORT=8767
-# token 文件路径（0600）。配置文件里绝不写 token 明文。
-# 留空则默认 ~/.config/uart-mcp/token
-UART_MCP_TOKEN_FILE=
-
-# ---- AT 指令预设段 ----
-# 段名格式 [at.preset.<name>]，cmd 必填，其余可省。
-# expect 为空时以「独立 OK 行」为成功；error_re 为空时识别
-# ERROR / +CME ERROR: n / +CMS ERROR: n。
-[at.preset.ati]
-cmd = ATI
-timeout_ms = 1000
-retries = 2
-retry_interval_ms = 200
-mode = text
-line_ending = crlf
-
-[at.preset.csq]
-cmd = AT+CSQ
-expect = (?m)^\s*OK\s*$
-timeout_ms = 1000
-mode = text
-line_ending = crlf
-
-[at.preset.cpin]
-cmd = AT+CPIN?
-error_re = \+CME ERROR:\s*(\d+)
-timeout_ms = 1000
-mode = text
-line_ending = crlf
+# 可选全局项（不写即用内置默认）：
+# UART_MCP_LOG_LEVEL=info
+# UART_MCP_CAPTURE_DIR=
+# UART_MCP_SESSION_TTL_S=0
+# UART_MCP_AT_PRESET_FILE=

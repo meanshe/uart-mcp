@@ -30,19 +30,19 @@ func New(rt *tools.Runtime) (*sdk.Server, error) {
 	}, nil)
 
 	register(srv, rt, "uart_ports",
-		"列出本机可用串口：设备名、描述、硬件 ID、VID/PID、是否被占用。",
+		"列出本机可用串口与配置声明的别名目录 aliases[]（name/description/present/active）；description 是选择哪路串口的依据，别名同时是会话 id。",
 		tools.PortsHandler, contracts.PortsInput{}, contracts.PortsOutput{})
 
 	register(srv, rt, "uart_open",
-		"打开一个串口并建立会话，同时自动开始实时采集落盘。可用物理端口名或登记别名；返回 session 与 capture_raw / capture_jsonl 路径。",
+		"打开一路串口并建立会话，同时自动开始实时采集落盘。port 用配置别名或物理端口名；会话 id 等于别名（或直接打开时的端口名），多个别名可同时打开、互不干扰。返回 capture_raw / capture_jsonl 路径。",
 		tools.OpenHandler, contracts.OpenInput{}, contracts.OpenOutput{})
 
 	register(srv, rt, "uart_close",
-		"关闭一个串口会话并释放端口；all=true 关闭全部。关闭时自动恢复 RS485 / RTS 方向态。",
+		"关闭一个串口会话并释放端口；session 填别名或物理端口名，all=true 关闭全部。关闭时自动恢复 RS485 / RTS 方向态。",
 		tools.CloseHandler, contracts.CloseInput{}, contracts.CloseOutput{})
 
 	register(srv, rt, "uart_sessions",
-		"列出当前所有串口会话，含状态、参数、收发字节数、序号与空闲时长。",
+		"列出当前所有串口会话（每路一个别名），含状态、参数、收发字节数、序号与空闲时长。",
 		tools.SessionsHandler, contracts.SessionsInput{}, contracts.SessionsOutput{})
 
 	register(srv, rt, "uart_config",
@@ -62,7 +62,7 @@ func New(rt *tools.Runtime) (*sdk.Server, error) {
 		tools.LogHandler, contracts.LogInput{}, contracts.LogOutput{})
 
 	register(srv, rt, "uart_devices",
-		"端口登记：列出别名登记项，或原子覆盖写入登记文件（别名 → 物理端口 + 默认参数）。",
+		"列出配置文件 [port.<别名>] 段声明的所有串口：别名、物理端口、用途说明、波特率、在位与会话状态，以及当前活动会话。别名只能通过配置文件声明。",
 		tools.DevicesHandler, contracts.DevicesInput{}, contracts.DevicesOutput{})
 
 	register(srv, rt, "uart_at_run",

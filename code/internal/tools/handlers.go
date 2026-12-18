@@ -32,15 +32,17 @@ func PortsHandler(_ context.Context, rt *Runtime, in contracts.PortsInput) (cont
 		}
 		ports = kept
 	}
+	byPort := aliasByPort(rt)
 	for _, p := range ports {
 		out.Ports = append(out.Ports, contracts.PortInfo{
 			Device: p.Device, Description: p.Description, HWID: p.HWID,
 			VID: p.VID, PID: p.PID, SerialNumber: p.SerialNumber,
 			Manufacturer: p.Manufacturer, Product: p.Product, Location: p.Location,
-			Busy: p.Busy, Source: p.Source,
+			Busy: p.Busy, Source: p.Source, Alias: byPort[p.Device],
 		})
 	}
 	out.Count = len(out.Ports)
+	out.Aliases = aliasCatalog(rt)
 	out.Environment = contracts.EnvInfo{
 		OSName: runtime.GOOS, Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		NativeBackend: true,
@@ -59,35 +61,21 @@ func OpenHandler(_ context.Context, rt *Runtime, in contracts.OpenInput) (contra
 	out := contracts.OpenOutput{OK: true}
 	if strings.TrimSpace(in.Port) == "" {
 		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-			mcperrors.New(mcperrors.CodeInvalidArg, "缺少参数 port", "给物理端口名或已登记的别名"))
+			mcperrors.New(mcperrors.CodeInvalidArg, "缺少参数 port", "用 uart_ports 的 aliases[].name，或给物理端口名"))
 	}
-	target, source := in.Port, "direct"
+	target, source, alias, id := in.Port, "direct", "", sessionID(in.Port)
 	s := settingsFrom(rt.Cfg)
-	if e, ok := rt.Devices.Resolve(in.Port); ok {
-		target, source = e.Port, "registry"
-		if e.Baudrate > 0 {
-			s.Baudrate = e.Baudrate
-		}
-		if e.Bytesize > 0 {
-			s.Bytesize = e.Bytesize
-		}
-		if e.Parity != "" {
-			s.Parity = e.Parity
-		}
-		if e.Stopbits > 0 {
-			s.Stopbits = e.Stopbits
-		}
-		if e.FlowControl != "" {
-			s.FlowControl = e.FlowControl
-		}
+	if d, ok := rt.Cfg.Ports[in.Port]; ok {
+		target, source, alias, id = d.Port, "alias", d.Name, d.Name
+		applyPortDef(&s, d)
 	}
 	applyOpenOverrides(&s, in)
-	sess, err := rt.Store.Open(target, in.Port, source, s, rs485From(rt.Cfg))
+	sess, err := rt.Store.Open(id, target, in.Port, source, s, rs485From(rt.Cfg))
 	if err != nil {
 		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
 	}
 	snap := sess.Snapshot()
-	out.Session, out.Port, out.Target, out.Source = snap.Session, snap.Port, snap.Target, snap.Source
+	out.Session, out.Alias, out.Port, out.Target, out.Source = snap.Session, alias, snap.Port, snap.Target, snap.Source
 	out.Settings, out.RS485 = snap.Settings, snap.RS485
 	out.BytesRX, out.BytesTX = snap.BytesRX, snap.BytesTX
 	out.Lines, out.LastSeq = snap.Lines, snap.LastSeq
@@ -436,36 +424,26 @@ func LogHandler(_ context.Context, rt *Runtime, in contracts.LogInput) (contract
 	return out, nil
 }
 
-// ---------------- 9. uart_devices（可选扩展） ----------------
+// ---------------- 9. uart_devices（可选扩展：别名目录） ----------------
 
 func DevicesHandler(_ context.Context, rt *Runtime, in contracts.DevicesInput) (contracts.DevicesOutput, error) {
 	action := defaultStr(strings.ToLower(in.Action), "list")
 	out := contracts.DevicesOutput{
-		OK: true, Entries: []contracts.DeviceEntry{}, OpenSessions: []contracts.OpenSession{},
-		PortsFile: rt.Devices.Path(),
+		OK: true, Aliases: []contracts.AliasInfo{}, OpenSessions: []contracts.OpenSession{},
+		ConfigFile: rt.Cfg.Path,
 	}
-	if action == "write" {
-		if len(in.Entries) == 0 {
-			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-				mcperrors.New(mcperrors.CodeInvalidArg, "entries 为空", "action=write 时必须给登记项数组"))
-		}
-		if err := rt.Devices.Write(in.Entries); err != nil {
-			return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint, err)
-		}
-	} else if action != "list" {
+	if action != "list" {
 		return out, fail(&out.OK, &out.Code, &out.Message, &out.Hint,
-			mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("action=%q 非法", action), "action 取值：list / write"))
+			mcperrors.New(mcperrors.CodeInvalidArg, fmt.Sprintf("action=%q 非法", action),
+				"仅支持 list；别名在配置文件的 [port.<别名>] 段声明"))
 	}
-	out.Entries = rt.Devices.List()
-	out.Count = len(out.Entries)
+	out.Aliases = aliasCatalog(rt)
+	out.Count = len(out.Aliases)
 	list, _, _ := rt.Store.List(false, 0)
 	for _, s := range list {
 		out.OpenSessions = append(out.OpenSessions, contracts.OpenSession{
 			Session: s.Session, Port: s.Port, Target: s.Target, Open: s.Open,
 		})
-	}
-	if e := rt.Devices.LoadError(); e != nil && action == "list" {
-		logx.Warn("ports_registry_load", "path", rt.Devices.Path(), "detail", e.Error())
 	}
 	return out, nil
 }

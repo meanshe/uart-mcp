@@ -21,6 +21,19 @@ type PortInfo struct {
 	Location     string `json:"location,omitempty" jsonschema:"总线位置"`
 	Busy         bool   `json:"busy" jsonschema:"是否已被占用"`
 	Source       string `json:"source" jsonschema:"枚举来源"`
+	Alias        string `json:"alias,omitempty" jsonschema:"配置中登记该物理端口的别名，等于会话 id"`
+}
+
+// AliasInfo 是配置里声明的一路串口，agent 靠 description 判断与哪路通信。
+type AliasInfo struct {
+	Name        string `json:"name" jsonschema:"别名，同时是会话 id"`
+	Port        string `json:"port" jsonschema:"物理端口名"`
+	Description string `json:"description" jsonschema:"用途说明，agent 选串口的依据"`
+	Baudrate    int    `json:"baudrate" jsonschema:"声明的波特率，0 表示用内置默认"`
+	Note        string `json:"note,omitempty" jsonschema:"备注"`
+	Session     string `json:"session,omitempty" jsonschema:"已打开时的会话 id，等于别名"`
+	Active      bool   `json:"active" jsonschema:"是否已建立会话"`
+	Present     bool   `json:"present" jsonschema:"物理端口当前是否被枚举到"`
 }
 
 // EnvInfo 描述运行环境。
@@ -60,10 +73,11 @@ type RS485Info struct {
 
 // SessionInfo 是会话快照。
 type SessionInfo struct {
-	Session        string    `json:"session" jsonschema:"会话 id"`
+	Session        string    `json:"session" jsonschema:"会话 id，等于别名或物理端口名"`
+	Alias          string    `json:"alias,omitempty" jsonschema:"配置别名；直接按物理端口打开时为空"`
 	Port           string    `json:"port" jsonschema:"物理端口"`
 	Target         string    `json:"target" jsonschema:"open 时传入的原始目标（可能是别名）"`
-	Source         string    `json:"source" jsonschema:"direct / registry"`
+	Source         string    `json:"source" jsonschema:"alias / direct"`
 	State          string    `json:"state" jsonschema:"opening / ready / busy / dead / closing / closed"`
 	Settings       Settings  `json:"settings" jsonschema:"当前串口参数"`
 	RS485          RS485Info `json:"rs485" jsonschema:"RS485 配置快照"`
@@ -93,18 +107,6 @@ type LineInfo struct {
 	Dir  string  `json:"dir" jsonschema:"方向 rx / tx"`
 	Len  int     `json:"len" jsonschema:"原始字节数"`
 	Text string  `json:"text" jsonschema:"行文本（已剥行尾）"`
-}
-
-// DeviceEntry 是端口别名登记项。
-type DeviceEntry struct {
-	Name        string  `json:"name" jsonschema:"别名"`
-	Port        string  `json:"port" jsonschema:"物理端口名"`
-	Baudrate    int     `json:"baudrate,omitempty" jsonschema:"默认波特率"`
-	Bytesize    int     `json:"bytesize,omitempty" jsonschema:"默认数据位"`
-	Parity      string  `json:"parity,omitempty" jsonschema:"默认校验位"`
-	Stopbits    float64 `json:"stopbits,omitempty" jsonschema:"默认停止位"`
-	FlowControl string  `json:"flow_control,omitempty" jsonschema:"默认流控"`
-	Note        string  `json:"note,omitempty" jsonschema:"备注"`
 }
 
 // OpenSession 是 devices 返回里的活动会话摘要。
@@ -144,6 +146,7 @@ type PortsInput struct {
 type PortsOutput struct {
 	OK          bool        `json:"ok" jsonschema:"查询是否成功"`
 	Ports       []PortInfo  `json:"ports" jsonschema:"可用串口列表"`
+	Aliases     []AliasInfo `json:"aliases" jsonschema:"配置声明的串口别名目录，按 description 选择"`
 	Count       int         `json:"count" jsonschema:"端口数量"`
 	Environment EnvInfo     `json:"environment" jsonschema:"运行环境"`
 	Backend     BackendInfo `json:"backend" jsonschema:"后端与 RS485 能力"`
@@ -167,10 +170,11 @@ type OpenInput struct {
 
 type OpenOutput struct {
 	OK             bool      `json:"ok" jsonschema:"打开是否成功"`
-	Session        string    `json:"session" jsonschema:"会话 id"`
+	Session        string    `json:"session" jsonschema:"会话 id，等于别名或物理端口名"`
+	Alias          string    `json:"alias,omitempty" jsonschema:"配置别名；直接按物理端口打开时为空"`
 	Port           string    `json:"port" jsonschema:"物理端口"`
 	Target         string    `json:"target" jsonschema:"open 时传入的原始目标"`
-	Source         string    `json:"source" jsonschema:"direct / registry"`
+	Source         string    `json:"source" jsonschema:"alias / direct"`
 	Settings       Settings  `json:"settings" jsonschema:"生效的串口参数"`
 	RS485          RS485Info `json:"rs485" jsonschema:"RS485 配置快照"`
 	CaptureRaw     string    `json:"capture_raw,omitempty" jsonschema:"原始流落盘路径，可直接 tail -F"`
@@ -348,16 +352,15 @@ type LogOutput struct {
 // ---------- 9. uart_devices（可选扩展） ----------
 
 type DevicesInput struct {
-	Action  string        `json:"action,omitempty" jsonschema:"list / write，默认 list"`
-	Entries []DeviceEntry `json:"entries,omitempty" jsonschema:"write 动作的登记项数组"`
+	Action string `json:"action,omitempty" jsonschema:"仅支持 list，默认 list"`
 }
 
 type DevicesOutput struct {
 	OK           bool          `json:"ok" jsonschema:"操作是否成功"`
-	Entries      []DeviceEntry `json:"entries" jsonschema:"登记项列表"`
-	Count        int           `json:"count" jsonschema:"登记项数量"`
+	Aliases      []AliasInfo   `json:"aliases" jsonschema:"配置声明的串口别名目录"`
+	Count        int           `json:"count" jsonschema:"别名数量"`
 	OpenSessions []OpenSession `json:"open_sessions" jsonschema:"当前活动会话摘要"`
-	PortsFile    string        `json:"ports_file" jsonschema:"登记文件路径"`
+	ConfigFile   string        `json:"config_file" jsonschema:"别名来源的配置文件路径，空表示全走内置默认"`
 	Code         string        `json:"code,omitempty" jsonschema:"错误码，成功时为空"`
 	Message      string        `json:"message,omitempty" jsonschema:"错误描述，成功时为空"`
 	Hint         string        `json:"hint,omitempty" jsonschema:"可操作的修复建议，成功时为空"`

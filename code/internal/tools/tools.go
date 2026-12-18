@@ -1,15 +1,11 @@
-// Package tools 是纯业务层：13 个 MCP 工具的 Handler 不 import MCP SDK，
+// Package tools 是纯业务层：MCP 工具的 Handler 不 import MCP SDK，
 // 便于单元测试与 SDK 代际隔离。
 package tools
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"os"
-	"path/filepath"
+	"sort"
 	"strings"
-	"sync"
 
 	"github.com/meanshe/uart-mcp/internal/at"
 	"github.com/meanshe/uart-mcp/internal/config"
@@ -27,10 +23,9 @@ type Runtime struct {
 	Store   *uart.Store
 	AT      *at.Engine
 	Presets *at.PresetStore
-	Devices *DeviceRegistry
 }
 
-// NewRuntime 装配业务层。
+// NewRuntime 装配业务层。别名登记表直接来自配置 [port.*] 段，不读额外文件。
 func NewRuntime(cfg *config.Config) *Runtime {
 	store := uart.NewStore(uart.StoreConfig{
 		MaxSessions: cfg.MaxSessions, MaxLogLines: cfg.MaxLogLines,
@@ -48,17 +43,8 @@ func NewRuntime(cfg *config.Config) *Runtime {
 		},
 	})
 	presets := at.NewPresetStore(cfg.Presets)
-	portsFile := cfg.PortsFile
-	if portsFile == "" {
-		portsFile = filepath.Join("config", "ports.json")
-	}
-	devices := NewDeviceRegistry(config.ExpandHome(portsFile))
-	if err := devices.Load(); err != nil {
-		// 登记文件缺失/损坏不阻断启动，具体错误在 uart_devices 里呈现。
-		devices.loadErr = err
-	}
 	return &Runtime{
-		Cfg: cfg, Store: store, Presets: presets, Devices: devices,
+		Cfg: cfg, Store: store, Presets: presets,
 		AT: &at.Engine{
 			Presets: presets,
 			Defaults: at.Defaults{
@@ -81,19 +67,9 @@ func fail(ok *bool, code, message, hint *string, err error) error {
 
 func requireSession(rt *Runtime, id string) (*uart.Session, error) {
 	if strings.TrimSpace(id) == "" {
-		return nil, mcperrors.New(mcperrors.CodeInvalidArg, "缺少参数 session", "给会话 id，或先用 uart_sessions 查询")
+		return nil, mcperrors.New(mcperrors.CodeInvalidArg, "缺少参数 session", "给会话 id（别名或物理端口名），或先用 uart_ports 查询")
 	}
 	return rt.Store.Get(id)
-}
-
-func clampInt(v, min, max int) int {
-	if v < min {
-		return min
-	}
-	if v > max {
-		return max
-	}
-	return v
 }
 
 func defaultStr(v, def string) string {
@@ -109,6 +85,31 @@ func settingsFrom(cfg *config.Config) uart.Settings {
 		Parity: cfg.DefaultParity, Stopbits: cfg.DefaultStop,
 		FlowControl: cfg.FlowControl, TimeoutS: cfg.ReadTimeoutS,
 		Mode: uart.Mode(cfg.Mode),
+	}
+}
+
+// applyPortDef 把别名段的声明覆盖到默认参数上；未声明的键保持内置默认。
+func applyPortDef(s *uart.Settings, d config.PortDef) {
+	if d.Baudrate > 0 {
+		s.Baudrate = d.Baudrate
+	}
+	if d.Bytesize > 0 {
+		s.Bytesize = d.Bytesize
+	}
+	if d.Parity != "" {
+		s.Parity = d.Parity
+	}
+	if d.Stopbits > 0 {
+		s.Stopbits = d.Stopbits
+	}
+	if d.FlowControl != "" {
+		s.FlowControl = d.FlowControl
+	}
+	if d.Mode != "" {
+		s.Mode = uart.Mode(d.Mode)
+	}
+	if d.TimeoutS > 0 {
+		s.TimeoutS = d.TimeoutS
 	}
 }
 
@@ -160,99 +161,78 @@ func settingsInfo(s uart.Settings) contracts.Settings {
 	}
 }
 
-// ---------- 端口别名登记 ----------
+// ---------- 端口别名（配置 [port.<alias>] 段） ----------
 
-// DeviceRegistry 管理 ports.json 里的别名 → 物理端口 + 默认参数。
-type DeviceRegistry struct {
-	mu      sync.Mutex
-	path    string
-	entries []contracts.DeviceEntry
-	loadErr error
+// aliasDefs 返回按别名排序的登记项，保证多次查询结果稳定。
+func aliasDefs(rt *Runtime) []config.PortDef {
+	defs := make([]config.PortDef, 0, len(rt.Cfg.Ports))
+	for _, d := range rt.Cfg.Ports {
+		defs = append(defs, d)
+	}
+	sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
+	return defs
 }
 
-// NewDeviceRegistry 创建登记仓库（不立即读文件）。
-func NewDeviceRegistry(path string) *DeviceRegistry {
-	return &DeviceRegistry{path: path}
-}
-
-// Load 读取登记文件；文件不存在不是错误。
-func (d *DeviceRegistry) Load() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	b, err := os.ReadFile(d.path)
+// portPresence 返回当前枚举到的物理端口集合（含被占用端口）。
+func portPresence() map[string]bool {
+	ports, err := uart.ListPorts()
 	if err != nil {
-		if os.IsNotExist(err) {
-			d.entries = nil
-			return nil
-		}
-		return fmt.Errorf("读取登记文件 %s 失败: %w", d.path, err)
+		return map[string]bool{}
 	}
-	var doc struct {
-		Ports []contracts.DeviceEntry `json:"ports"`
+	m := make(map[string]bool, len(ports))
+	for _, p := range ports {
+		m[p.Device] = true
 	}
-	if err := json.Unmarshal(b, &doc); err != nil {
-		return fmt.Errorf("解析登记文件 %s 失败: %w", d.path, err)
-	}
-	d.entries = doc.Ports
-	return nil
+	return m
 }
 
-// List 返回登记项副本。
-func (d *DeviceRegistry) List() []contracts.DeviceEntry {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return append([]contracts.DeviceEntry(nil), d.entries...)
-}
-
-// Resolve 按别名解析，命中时返回登记项。
-func (d *DeviceRegistry) Resolve(name string) (contracts.DeviceEntry, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, e := range d.entries {
-		if e.Name == name {
-			return e, true
-		}
+func aliasInfo(rt *Runtime, d config.PortDef, present map[string]bool) contracts.AliasInfo {
+	a := contracts.AliasInfo{
+		Name: d.Name, Port: d.Port, Description: d.Description,
+		Baudrate: d.Baudrate, Note: d.Note, Present: present[d.Port],
 	}
-	return contracts.DeviceEntry{}, false
+	if s, err := rt.Store.Get(d.Name); err == nil {
+		a.Session, a.Active = s.ID, true
+	}
+	return a
 }
 
-// Write 原子覆盖写登记文件（临时文件 + rename）。
-func (d *DeviceRegistry) Write(entries []contracts.DeviceEntry) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, e := range entries {
-		if strings.TrimSpace(e.Name) == "" || strings.TrimSpace(e.Port) == "" {
-			return mcperrors.New(mcperrors.CodeInvalidArg, "登记项非法", "每条登记至少需要 name 和 port")
+// aliasCatalog 构造别名目录：description 是 agent 选串口的依据，present 标出当前在位端口。
+func aliasCatalog(rt *Runtime) []contracts.AliasInfo {
+	present := portPresence()
+	defs := aliasDefs(rt)
+	out := make([]contracts.AliasInfo, 0, len(defs))
+	for _, d := range defs {
+		out = append(out, aliasInfo(rt, d, present))
+	}
+	return out
+}
+
+// aliasByPort 按物理端口反查别名，用于给枚举结果补 alias 字段。
+func aliasByPort(rt *Runtime) map[string]string {
+	out := map[string]string{}
+	for _, d := range aliasDefs(rt) {
+		if _, exists := out[d.Port]; !exists {
+			out[d.Port] = d.Name
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(d.path), 0o755); err != nil {
-		return mcperrors.New(mcperrors.CodeInvalidArg, "创建登记目录失败", "检查目录权限").WithDetail(err.Error())
-	}
-	b, err := json.MarshalIndent(struct {
-		Ports []contracts.DeviceEntry `json:"ports"`
-	}{Ports: entries}, "", "  ")
-	if err != nil {
-		return mcperrors.New(mcperrors.CodeInternal, "序列化登记项失败", "查看服务端 stderr 日志").WithDetail(err.Error())
-	}
-	tmp := d.path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return mcperrors.New(mcperrors.CodeInvalidArg, "写入登记文件失败", "检查目录是否存在、是否有写权限").WithDetail(err.Error())
-	}
-	if err := os.Rename(tmp, d.path); err != nil {
-		_ = os.Remove(tmp)
-		return mcperrors.New(mcperrors.CodeInvalidArg, "替换登记文件失败", "检查目录权限").WithDetail(err.Error())
-	}
-	d.entries = entries
-	d.loadErr = nil
-	return nil
+	return out
 }
 
-// LoadError 返回启动时的登记文件错误（供 uart_devices 呈现）。
-func (d *DeviceRegistry) LoadError() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.loadErr
+// sessionID 由目标名生成稳定的会话 id：别名直接用，物理端口去掉 /dev/ 前缀并替换非法字符。
+func sessionID(target string) string {
+	id := strings.TrimPrefix(target, "/dev/")
+	var b strings.Builder
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "port"
+	}
+	return b.String()
 }
-
-// Path 返回登记文件路径。
-func (d *DeviceRegistry) Path() string { return d.path }

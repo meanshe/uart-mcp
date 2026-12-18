@@ -194,8 +194,12 @@ func (s *Session) Snapshot() contracts.SessionInfo {
 		rawPath, jsonlPath, capErr, capDropped, capBytes, capEnabled = s.Cap.Status()
 	}
 	now := float64(time.Now().UnixNano()) / 1e9
+	alias := ""
+	if s.Source == "alias" {
+		alias = s.ID
+	}
 	return contracts.SessionInfo{
-		Session: s.ID, Port: s.Port, Target: s.Target, Source: s.Source,
+		Session: s.ID, Alias: alias, Port: s.Port, Target: s.Target, Source: s.Source,
 		State: state,
 		Settings: contracts.Settings{
 			Baudrate: st.Baudrate, Bytesize: st.Bytesize, Parity: st.Parity,
@@ -233,7 +237,6 @@ type Store struct {
 	sess    map[string]*Session
 	history []*Session
 	cfg     StoreConfig
-	next    int64
 }
 
 // NewStore 创建会话仓库。
@@ -250,28 +253,32 @@ func NewStore(cfg StoreConfig) *Store {
 	return &Store{sess: map[string]*Session{}, cfg: cfg}
 }
 
-// Open 打开一个串口并登记会话。
-func (st *Store) Open(port, target, source string, s Settings, rs RS485Config) (*Session, error) {
+// Open 打开一个串口并登记会话。id 由上层给出（别名或物理端口名），即后续工具的 session。
+func (st *Store) Open(id, port, target, source string, s Settings, rs RS485Config) (*Session, error) {
 	if err := s.Normalize(); err != nil {
 		return nil, mcperrors.New(mcperrors.CodeInvalidArg, "串口参数非法", err.Error())
 	}
 	st.mu.Lock()
 	for _, existing := range st.sess {
 		if existing.Port == port && !existing.closed {
-			id := existing.ID
+			used := existing.ID
 			st.mu.Unlock()
 			return nil, mcperrors.New(mcperrors.CodePortBusy,
 				fmt.Sprintf("端口已有会话：%s", port),
-				fmt.Sprintf("先 uart_close 关掉 %s，或改用其它端口", id)).WithSession(id)
+				fmt.Sprintf("先 uart_close 关掉 %s，或改用其它端口", used)).WithSession(used)
 		}
+	}
+	if _, exists := st.sess[id]; exists {
+		st.mu.Unlock()
+		return nil, mcperrors.New(mcperrors.CodePortBusy,
+			fmt.Sprintf("会话名已被占用：%s", id),
+			fmt.Sprintf("先 uart_close 关掉 %s，或换一个别名", id)).WithSession(id)
 	}
 	if len(st.sess) >= st.cfg.MaxSessions {
 		st.mu.Unlock()
 		return nil, mcperrors.New(mcperrors.CodeSessionLimit, "会话数已达上限",
 			"uart_close {all:true} 或调大 UART_MCP_MAX_SESSIONS")
 	}
-	st.next++
-	id := fmt.Sprintf("s%d", st.next)
 	st.mu.Unlock()
 
 	backend := NewBackend()

@@ -5,6 +5,7 @@ package tests
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,9 +20,13 @@ import (
 )
 
 func newClient(t *testing.T) (*sdk.ClientSession, func()) {
-	t.Helper()
 	// 显式指向一个不存在的路径，避免依赖开发者机器上的 ~/.config 配置。
-	cfg, err := config.Load(filepath.Join(t.TempDir(), "none.conf"))
+	return newClientWithConfig(t, filepath.Join(t.TempDir(), "none.conf"))
+}
+
+func newClientWithConfig(t *testing.T, confPath string) (*sdk.ClientSession, func()) {
+	t.Helper()
+	cfg, err := config.Load(confPath)
 	if err != nil {
 		t.Fatalf("加载默认配置失败: %v", err)
 	}
@@ -139,6 +144,62 @@ func TestQueryToolsWithoutHardware(t *testing.T) {
 		if res.StructuredContent == nil {
 			t.Errorf("%s 应返回 structuredContent", name)
 		}
+	}
+}
+
+// TestAliasCatalog 断言配置别名可被 agent 发现，且 session 就是别名。
+func TestAliasCatalog(t *testing.T) {
+	conf := filepath.Join(t.TempDir(), "uart-mcp.conf")
+	body := "[port.console]\nport = COM_NOT_PRESENT_13\nbaudrate = 1500000\n" +
+		"description = 板卡调试串口\n[port.mcu]\nport = COM_NOT_PRESENT_7\n" +
+		"description = AT 模组\n"
+	if err := os.WriteFile(conf, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs, cleanup := newClientWithConfig(t, conf)
+	defer cleanup()
+
+	for _, name := range []string{"uart_devices", "uart_ports"} {
+		res := callTool(t, cs, name, map[string]any{})
+		if res.IsError {
+			t.Fatalf("%s 不应报错: %s", name, resultText(res))
+		}
+		b, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Aliases []struct {
+				Name, Port, Description string
+				Present, Active         bool
+			} `json:"aliases"`
+			ConfigFile string `json:"config_file"`
+		}
+		if err := json.Unmarshal(b, &doc); err != nil {
+			t.Fatalf("%s structuredContent 解析失败: %v", name, err)
+		}
+		if len(doc.Aliases) != 2 {
+			t.Fatalf("%s 应给出 2 路串口别名，实际 %d: %s", name, len(doc.Aliases), b)
+		}
+		for _, a := range doc.Aliases {
+			if a.Description == "" || a.Port == "" || a.Present || a.Active {
+				t.Errorf("%s 别名信息异常: %+v", name, a)
+			}
+		}
+		if name == "uart_devices" && doc.ConfigFile != conf {
+			t.Errorf("config_file 应指向实际配置: %q", doc.ConfigFile)
+		}
+	}
+
+	// 别名即会话 id：未打开时按别名发命令应得到 SESSION_NOT_FOUND。
+	res := callTool(t, cs, "uart_send", map[string]any{"session": "console", "text": "AT"})
+	if !res.IsError || !strings.Contains(resultText(res), "SESSION_NOT_FOUND") {
+		t.Fatalf("别名作为 session 的语义异常: %s", resultText(res))
+	}
+	// 别名只在配置文件声明，运行时写入必须明确拒绝。
+	res = callTool(t, cs, "uart_devices", map[string]any{"action": "write"})
+	if !res.IsError || !strings.Contains(resultText(res), "[port.") {
+		t.Fatalf("运行时登记应被拒绝并指向配置段: %s", resultText(res))
 	}
 }
 

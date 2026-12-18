@@ -2,6 +2,8 @@
 //
 // 优先级：进程环境变量 > uart-mcp.conf 文件 > 内置默认值。
 // 文件格式：KEY=VALUE，# 行注释，支持 export 前缀、${VAR} 展开与 [段名]。
+// [port.<别名>] 段声明串口及其别名，别名即会话 id；[at.preset.*] 段声明 AT 预设。
+// 配置文件只需列端口；其余可调项走内置默认，必要时用环境变量覆盖。
 // 注意：不剥行内 # 注释，配置文件里禁止写行内注释。
 package config
 
@@ -16,6 +18,22 @@ import (
 	"github.com/meanshe/uart-mcp/internal/contracts"
 	"github.com/meanshe/uart-mcp/internal/logx"
 )
+
+// PortDef 是配置文件 [port.<alias>] 段声明的一路串口。
+// Name 即别名，也是该串口会话的 session id；agent 靠 Description 判断用途。
+type PortDef struct {
+	Name        string
+	Port        string
+	Description string
+	Baudrate    int
+	Bytesize    int
+	Parity      string
+	Stopbits    float64
+	FlowControl string
+	Mode        string
+	TimeoutS    float64
+	Note        string
+}
 
 // Config 是运行期全部可配置项。
 type Config struct {
@@ -51,7 +69,6 @@ type Config struct {
 	CaptureRetention int
 	CaptureQueueSize int
 
-	PortsFile   string
 	LogLevel    string
 	LogDir      string
 	MaxLogFrame int
@@ -59,6 +76,9 @@ type Config struct {
 	MCPPort     int
 	TokenFile   string
 
+	// Path 是实际命中的配置文件路径；空表示全部走内置默认。
+	Path    string
+	Ports   map[string]PortDef
 	Presets map[string]contracts.Preset
 }
 
@@ -109,7 +129,7 @@ func defaults() *Config {
 		ATRetryIntervalMS: defATRetryMS,
 		LogLevel:          defLogLevel, MaxLogFrame: defMaxLogFrame,
 		MCPBind: defMCPBind, MCPPort: defMCPPort,
-		Presets: map[string]contracts.Preset{},
+		Ports: map[string]PortDef{}, Presets: map[string]contracts.Preset{},
 	}
 }
 
@@ -121,11 +141,12 @@ type confFile struct {
 
 // Load 加载配置。path 非空时只用该路径；为空时按三个候选路径依次尝试，命中即返回。
 func Load(path string) (*Config, error) {
-	cf, err := loadFile(path)
+	cf, used, err := loadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	c := defaults()
+	c.Path = used
 
 	get := func(key string) (string, bool) {
 		if v, ok := os.LookupEnv(envPrefix + key); ok {
@@ -185,7 +206,6 @@ func Load(path string) (*Config, error) {
 	str("FLOW_CONTROL", &c.FlowControl)
 	str("MODE", &c.Mode)
 	str("AT_PRESET_FILE", &c.ATPresetFile)
-	str("PORTS_FILE", &c.PortsFile)
 	str("LOG_LEVEL", &c.LogLevel)
 	str("LOG_DIR", &c.LogDir)
 	str("MCP_BIND", &c.MCPBind)
@@ -249,6 +269,10 @@ func Load(path string) (*Config, error) {
 		c.CaptureDir = ExpandHome(c.CaptureDir)
 	}
 
+	// 端口别名：只看 [port.*] 段；别名即会话 id，配置文件是唯一登记处。
+	if cf != nil {
+		mergePorts(c.Ports, cf.sections)
+	}
 	// 预设：配置内 [at.preset.*] 段，再叠加独立预设文件（后者覆盖同名）。
 	if cf != nil {
 		mergePresets(c.Presets, cf.sections)
@@ -269,6 +293,51 @@ func Load(path string) (*Config, error) {
 		c.Mode = defMode
 	}
 	return c, nil
+}
+
+// mergePorts 把 [port.<alias>] 段解析为别名登记表。缺少 port 的段忽略并告警。
+func mergePorts(dst map[string]PortDef, sections map[string]map[string]string) {
+	const prefix = "port."
+	for sec, kv := range sections {
+		if !strings.HasPrefix(sec, prefix) {
+			continue
+		}
+		name := strings.TrimPrefix(sec, prefix)
+		if name == "" {
+			continue
+		}
+		p := PortDef{Name: name}
+		for k, v := range kv {
+			v = strings.TrimSpace(v)
+			switch strings.ToLower(k) {
+			case "port", "device":
+				p.Port = v
+			case "description", "desc":
+				p.Description = v
+			case "note":
+				p.Note = v
+			case "baudrate":
+				p.Baudrate, _ = strconv.Atoi(v)
+			case "bytesize":
+				p.Bytesize, _ = strconv.Atoi(v)
+			case "parity":
+				p.Parity = v
+			case "stopbits":
+				p.Stopbits, _ = strconv.ParseFloat(v, 64)
+			case "flow_control":
+				p.FlowControl = v
+			case "mode":
+				p.Mode = v
+			case "timeout_s":
+				p.TimeoutS, _ = strconv.ParseFloat(v, 64)
+			}
+		}
+		if p.Port == "" {
+			logx.Warn("port_alias_missing_device", "alias", name, "note", "段内需要 port=物理端口名")
+			continue
+		}
+		dst[name] = p
+	}
 }
 
 func mergePresets(dst map[string]contracts.Preset, sections map[string]map[string]string) {
@@ -308,7 +377,7 @@ func mergePresets(dst map[string]contracts.Preset, sections map[string]map[strin
 	}
 }
 
-func loadFile(path string) (*confFile, error) {
+func loadFile(path string) (*confFile, string, error) {
 	var candidates []string
 	if path != "" {
 		// 显式指定路径不存在时给出明确日志，避免静默回退到默认配置造成困惑。
@@ -328,13 +397,13 @@ func loadFile(path string) (*confFile, error) {
 	for _, c := range candidates {
 		cf, err := parseConfFile(c)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if cf != nil {
-			return cf, nil
+			return cf, c, nil
 		}
 	}
-	return &confFile{kv: map[string]string{}, sections: map[string]map[string]string{}}, nil
+	return &confFile{kv: map[string]string{}, sections: map[string]map[string]string{}}, "", nil
 }
 
 // parseConfFile 解析单个配置文件；文件不存在返回 (nil, nil)。
@@ -374,9 +443,12 @@ func parseConfFile(path string) (*confFile, error) {
 		val := strings.Trim(strings.TrimSpace(v), "\"'")
 		val = os.ExpandEnv(val)
 		if section == "" {
+			// 顶层键统一存成「无前缀大写」形式，与 get() 的查询口径一致：
+			// 文件里可写 UART_MCP_LOG_LEVEL，环境变量也用同一名字。
+			key = strings.TrimPrefix(strings.ToUpper(key), envPrefix)
 			cf.kv[key] = val
 		} else {
-			cf.sections[section][key] = val
+			cf.sections[section][strings.ToLower(key)] = val
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -417,6 +489,6 @@ func (c *Config) Redact() map[string]any {
 		"at_default_timeout_ms": c.ATDefaultTimeoutMS, "at_default_retries": c.ATDefaultRetries,
 		"log_level": c.LogLevel, "log_dir": c.LogDir,
 		"mcp_bind": c.MCPBind, "mcp_port": c.MCPPort,
-		"preset_count": len(c.Presets),
+		"config_file": c.Path, "port_count": len(c.Ports), "preset_count": len(c.Presets),
 	}
 }
