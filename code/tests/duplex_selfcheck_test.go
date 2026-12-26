@@ -136,8 +136,8 @@ func TestSelfCheck_RXLogLinesAfterSend(t *testing.T) {
 	defer cleanup()
 
 	// 真机形态：命令行回显（RX）+ 跨分片输出行 + 无换行的提示符。
-	// 每片 12 字节、间隔 8ms，比 COM13 实测的 32B 分片更苛刻。
-	rx := "uname -a\r\r\nLinux friendlywrt 6.1.141 aarch64\r\nroot@FriendlyWrt:~# "
+	// 每片 12 字节、间隔 8ms，比 COM7 实测的 32B 分片更苛刻。
+	rx := "uname -a\r\r\nLinux testboard 6.1.141 aarch64\r\nroot@TestBoard:~# "
 	backend := &scriptedBackend{script: splitChunks(rx, 12), gap: 8 * time.Millisecond}
 	sess := uart.NewSession("console", "SELFCHECK_MOCK", "console", "alias",
 		backend, uart.NewLog(4096), nil)
@@ -155,13 +155,13 @@ func TestSelfCheck_RXLogLinesAfterSend(t *testing.T) {
 	t.Logf("send 返回 tx_seq=%d, sent_bytes=%d", send.TxSeq, send.SentBytes)
 
 	since := send.TxSeq + 1
-	const wantLine = "Linux friendlywrt 6.1.141 aarch64"
+	const wantLine = "Linux testboard 6.1.141 aarch64"
 
 	// W1-1/W1-2: agent 的真实用法——带 pattern + follow_s 等目标行，
 	// 跨 12B 分片的输出必须行化成完整一行后才命中，且回显不能混进来。
 	hit := decodeDoc[logDoc](t, callTool(t, cs, "uart_log", map[string]any{
 		"session": "console", "since_seq": since, "dir": "rx",
-		"pattern": `Linux friendlywrt 6\.1\.141`, "follow_s": 2, "no_echo": true,
+		"pattern": `Linux testboard 6\.1\.141`, "follow_s": 2, "no_echo": true,
 	}))
 	t.Logf("pattern 查询: line_count=%d timed_out=%v lines=%+v", hit.LineCount, hit.TimedOut, hit.Lines)
 	if hit.LineCount != 1 || hit.TimedOut {
@@ -174,7 +174,7 @@ func TestSelfCheck_RXLogLinesAfterSend(t *testing.T) {
 	// W1-3: 无换行的提示符在静止后成行，follow_s 长轮询能等到它。
 	prompt := decodeDoc[logDoc](t, callTool(t, cs, "uart_log", map[string]any{
 		"session": "console", "since_seq": since, "dir": "rx",
-		"pattern": `root@FriendlyWrt:~# $`, "follow_s": 2, "no_echo": true,
+		"pattern": `root@TestBoard:~# $`, "follow_s": 2, "no_echo": true,
 	}))
 	if prompt.LineCount != 1 || prompt.TimedOut {
 		t.Fatalf("follow_s 未抓到静止成行的提示符: %+v", prompt)

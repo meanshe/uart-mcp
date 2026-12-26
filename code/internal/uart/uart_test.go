@@ -102,7 +102,7 @@ func TestCaptureFiles(t *testing.T) {
 	dir := t.TempDir()
 	c := NewCapture(CaptureConfig{
 		Enabled: true, Dir: dir, MaxBytes: 1 << 20, Retention: 2, QueueSize: 16,
-	}, "s1", "COM13")
+	}, "s1", "COM7")
 	defer c.Close()
 	l := NewLog(100)
 	chunk := []byte("hello\n")

@@ -12,7 +12,7 @@ func TestPortSectionsAreAliasRegistry(t *testing.T) {
 	body := "# 精简配置：只声明要用的串口\n" +
 		"UART_MCP_LOG_LEVEL=warn\n" +
 		"[port.console]\n" +
-		"port = COM13\n" +
+		"port = COM7\n" +
 		"baudrate = 1500000\n" +
 		"description = 板卡调试串口\n" +
 		"[port.mcu]\n" +
@@ -34,7 +34,7 @@ func TestPortSectionsAreAliasRegistry(t *testing.T) {
 		t.Fatalf("应有 2 个有效别名，实际 %d: %+v", len(c.Ports), c.Ports)
 	}
 	console := c.Ports["console"]
-	if console.Port != "COM13" || console.Baudrate != 1500000 || console.Description != "板卡调试串口" {
+	if console.Port != "COM7" || console.Baudrate != 1500000 || console.Description != "板卡调试串口" {
 		t.Fatalf("console 别名解析异常: %+v", console)
 	}
 	if c.Ports["mcu"].Port != "/dev/ttyUSB0" || c.Ports["mcu"].Baudrate != 115200 {

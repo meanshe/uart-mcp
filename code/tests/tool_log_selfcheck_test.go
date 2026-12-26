@@ -37,7 +37,7 @@ func TestSelfCheck_ToolInteractionLog(t *testing.T) {
 
 	// 用脚本化后端让 uart_send 真正成功，同时让采集旁路有 RX 数据可落盘。
 	backend := &scriptedBackend{
-		script: splitChunks("uname -a\r\nLinux friendlywrt 6.1.141 aarch64\r\n", 12),
+		script: splitChunks("uname -a\r\nLinux testboard 6.1.141 aarch64\r\n", 12),
 	}
 	cap := uart.NewCapture(uart.CaptureConfig{
 		Enabled: true, Dir: captureDir, MaxBytes: 1 << 20, Retention: 2, QueueSize: 64,
@@ -103,7 +103,7 @@ func TestSelfCheck_ToolInteractionLog(t *testing.T) {
 	if strings.Contains(text, secretSentinel) {
 		t.Errorf("交互日志泄露了 text 负载（口令风险）: %s", text)
 	}
-	if strings.Contains(text, "Linux friendlywrt 6.1.141 aarch64") {
+	if strings.Contains(text, "Linux testboard 6.1.141 aarch64") {
 		t.Errorf("交互日志混入了串口 RX 内容，与采集日志未隔离: %s", text)
 	}
 

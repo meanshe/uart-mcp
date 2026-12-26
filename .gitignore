@@ -38,3 +38,10 @@ go.work.sum
 # 本地构建产物
 code/dist/
 code/target/
+code/bin/
+
+# 本地日志与采集数据（原文可能含凭据，绝不入库）
+*.log
+*.jsonl
+*.raw
+uart-mcp.token
