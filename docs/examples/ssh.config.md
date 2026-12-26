@@ -14,8 +14,8 @@
 
 ```json
 "uart-mcp": {
-  "command": "E:/meanshe/arm-devtool-mcp/arm-devtool/tools/mcp/packages/uart-mcp/bin/win-amd64/uart_mcp.exe",
-  "args": ["serve", "--config", "E:/meanshe/arm-devtool-mcp/arm-devtool/tools/mcp/packages/uart-mcp/config/uart-mcp.conf"],
+  "command": "/absolute/path/to/uart_mcp.exe",
+  "args": ["serve", "--config", "/absolute/path/to/uart-mcp.conf"],
   "env": { "UART_MCP_LOG_LEVEL": "info", "UART_MCP_LOG_DIR": "~/.uart-mcp/log" }
 }
 ```
@@ -27,6 +27,8 @@
 | 日志级别放 `env` / `--log-level` | 服务端运行日志只走 stderr，stdout 全部留给 JSON-RPC |
 | `UART_MCP_LOG_DIR` 让交互日志可查 | 不设则只写 stderr，MCP 客户端可能丢弃；详见 §1.3 |
 | `UART_MCP_RPC_LOG=1` 按需临时开启 | 排查「WorkBuddy 到底发了什么报文」时才开，原文含负载；详见 §1.4 |
+
+示例里两处 `/absolute/path/to/...` 要换成本机实体二进制与配置文件的绝对路径（Windows 保留 `.exe`，Linux 去掉）。
 
 新配置**不会自动激活**：在连接器管理页右上角的自定义连接器入口点「信任」启用，必要时重开会话。启用后工具清单出现 `mcp__uart-mcp__*`，此后所有串口动作由 WorkBuddy 直接 `tools/call` 发起，**不要写脚本驱动 stdio，也不要借 `ssh-mcp` 等别的通道**。
 
