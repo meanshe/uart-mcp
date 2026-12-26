@@ -83,10 +83,12 @@ make build            # 或 ./build.sh（会跑门禁并出 6 份 + 投放）
 
 ```ini
 [port.console]
-port = COM13
+port = /dev/ttyUSB0
 baudrate = 1500000
-description = FriendlyWrt 板卡调试串口 CH340，登录 console
+description = ARM 板卡调试串口，登录 console
 ```
+
+端口名按平台改：Linux 用 `/dev/ttyUSB<N>`，Windows 用 `COM<N>`。
 
 别名即会话 id，agent 按 `description` 选路；多个别名可同时打开。支持 `#` 行注释、`${VAR}` 展开与 `[at.preset.*]` 段。
 优先级：**环境变量 > 配置文件 > 内置默认值**；全局高级项不写进文件，用同名环境变量覆盖（见 spec §4.3）。样例见

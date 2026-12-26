@@ -2,14 +2,15 @@
 # 优先级：环境变量 > 本文件 > 内置默认；支持 ${VAR} 展开、# 行注释。
 # 每个 [port.<别名>] 是一路串口；别名即会话 id，agent 按 description 判断用途。
 # 段内可选项：bytesize / parity / stopbits / flow_control / mode / timeout_s / note。
+# 端口名按平台改：Linux 用 /dev/ttyUSB<N>，Windows 用 COM<N>。
 
 [port.console]
-port = COM13
+port = /dev/ttyUSB0
 baudrate = 1500000
-description = FriendlyWrt 板卡调试串口 CH340，登录 console
+description = ARM 板卡调试串口，登录 console
 
 [port.mcu]
-port = COM99
+port = /dev/ttyS1
 baudrate = 115200
 description = 示例串口，改成实际端口后启用；未接入时 uart_ports 会标记 present=false
 

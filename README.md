@@ -28,7 +28,7 @@ go build -trimpath -ldflags "-s -w" -o bin/uart_mcp ./cmd/uart-mcp
 ./bin/uart_mcp version
 ```
 
-On Windows the binary is `uart_mcp.exe`. [`code/build.sh`](code/build.sh) is the integration entry point for the sibling `arm-devtool` repository: it runs the full gate, cross-compiles 6 targets (linux amd64 / aarch64 / armv5 / armv7, windows amd64), deploys the artifacts and verifies SHA256; set `REPO` to that repository's root if you use it.
+On Windows the binary is `uart_mcp.exe`. [`code/build.sh`](code/build.sh) is the integration entry point for the sibling `arm-devtool` repository: it runs the full gate, cross-compiles 6 targets (linux amd64 / aarch64 / arm64 / armv5 / armv7, windows amd64), deploys the artifacts and verifies SHA256; set `REPO=<arm-devtool repo root>` if the sibling checkout is not next to this one.
 
 ## Quick start
 
@@ -38,7 +38,7 @@ On Windows the binary is `uart_mcp.exe`. [`code/build.sh`](code/build.sh) is the
 [port.console]
 port = /dev/ttyUSB0
 baudrate = 1500000
-description = FriendlyWrt board console (CH340 USB-UART), login required
+description = ARM board debug console (USB-UART), login required
 
 [port.mcu]
 port = /dev/ttyS1
@@ -46,7 +46,7 @@ baudrate = 115200
 description = Sensor MCU AT command port
 ```
 
-Windows uses `COM13`-style names. `port` is required in each section; `baudrate` / `bytesize` / `parity` / `stopbits` / `flow_control` / `mode` / `timeout_s` are optional.
+Windows uses `COM<N>`-style names. `port` is required in each section; `baudrate` / `bytesize` / `parity` / `stopbits` / `flow_control` / `mode` / `timeout_s` are optional.
 
 **2. Register the server** with your MCP client (`~/.workbuddy/mcp.json`, Claude Desktop config, or equivalent). Use absolute paths — the subprocess working directory is not guaranteed:
 
@@ -111,7 +111,7 @@ Config file: `KEY=VALUE`, `#` comments, `export ` prefix, `${VAR}` expansion, `[
 | `UART_MCP_RPC_LOG_DIR` | follows log dir | Directory for `jsonrpc.*.jsonl` (0700 / 0600) |
 | `UART_MCP_TOKEN_FILE` | empty | Bearer token file for HTTP; never put token plaintext in config |
 
-The full table (26 keys), alias-section syntax, AT presets and error codes are in [spec §4](docs/spec.md) and [spec §7](docs/spec.md).
+The full table (35 keys), alias-section syntax, AT presets and error codes are in [spec §4](docs/spec.md) and [spec §7](docs/spec.md).
 
 ## Three log channels, deliberately separated
 

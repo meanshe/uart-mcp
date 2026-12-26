@@ -6,6 +6,8 @@
 > v2.0 变更：工具 13 → 10（8 核心 + 2 可选扩展）；取消消费型读，改为追加日志 + seq 游标；串口数据实时落盘。
 > 本文件是 uart-mcp 的**唯一事实来源**：目录结构、MCP 工具契约、错误码、配置字段、构建矩阵与验收口径均以本文为准。
 
+**变量约定**（公开仓库不写死任何机器的路径、网段或账户）：`{{REPO_ROOT}}` = 本源码仓根目录；`{{SRC_REPO}}` = `{{REPO_ROOT}}/code`；`{{INSTALL_ROOT}}` = 投放宿主 `arm-devtool` 仓库根目录；`{{REF_ROOT}}` = 参考实现所在目录；`{{SERIAL_PORT}}` / `{{BAUDRATE}}` / `{{SERIAL_USER}}` / `{{SERIAL_PASSWORD}}` / `{{BOARD_DISTRO}}` 分别代表现场串口设备、波特率、登录账户、口令与板卡发行版。shell 命令中的 `$VAR` 与构建脚本的 `REPO` / `VERSION` 为运行时环境变量。完整取值表见 `docs/examples/ssh.config.md` §0。
+
 ---
 
 ## 0. 决策记录（grill-me 设计树收敛结果）
@@ -13,7 +15,7 @@
 | 编号 | 决策 | 结论 |
 |---|---|---|
 | Q1 | 交付闸门 | A：本 spec 为活文档，设计树走空并确认共识后才写实现 |
-| Q2 | 源码/产物根目录 | A：源码在 `/e/meanshe/uart-mcp/code`；`packages/uart-mcp` 只放二进制、运行期脚本、配置与文档副本 |
+| Q2 | 源码/产物根目录 | A：源码在 `{{SRC_REPO}}`；`{{INSTALL_ROOT}}/arm-devtool/tools/mcp/packages/uart-mcp` 只放二进制、运行期脚本、配置与文档副本 |
 | Q3 | 「单个二进制」 | A：每个平台各一份**单文件自包含静态二进制**，共 6 份，主交付 win-amd64 |
 | Q4 | 契约基准 | C：错误体系沿用 Go 版 ssh-mcp，串口工具命名沿用 serial-mcp 风格改为 `uart_*` |
 | Q5 | 会话模型 | A：多 `session_id` + 独立 `uart_config` 支持运行中改参数 |
@@ -27,8 +29,8 @@
 
 ### 0.1 由环境事实钉死的硬约束（非决策项）
 
-1. `/z/arm-toolkit-mcp/ssh-mcp/` **不存在**；Go 参考实现实际在 `/e/meanshe/ssh-mcp/code/`。`/z/arm-toolkit-mcp/serial-mcp/` 是 Python 实现，仅作为**串口工具语义**参考。
-2. `/e/meanshe/arm-devtool-mcp/编译规范.md` §7 已以 uart-mcp 为范例钉死：Go、`SRC_REPO=/e/meanshe/uart-mcp/code`、`CMD=./cmd/uart-mcp`、`NAME=uart_mcp`、6 平台静态编译门禁。
+1. `{{REF_ROOT}}/ssh-mcp/` 下存在 Go 参考实现（`code/`），另有一份 Python 版 `serial-mcp/`；前者钉死错误体系与注册风格，后者仅作为**串口工具语义**参考。
+2. `{{INSTALL_ROOT}}/编译规范.md` §7 已以 uart-mcp 为范例钉死：Go、`SRC_REPO={{SRC_REPO}}`、`CMD=./cmd/uart-mcp`、`NAME=uart_mcp`、6 平台静态编译门禁。
 3. 两个参考实现的错误格式不一致：Go 版用 `mcperrors`（平铺 `code/message/hint/detail` + `isError` 文本块），Python 版用 `ToolError`（纯文本、无业务码）。**本文采用 Go 版**。
 4. **RS485 与 AT 在参考实现中均不存在**：serial-mcp README 行 415 明确把 AT/Modbus 列为非目标，全仓无 RS485 代码。这两块是纯新增能力，无既有契约可照抄。
 5. 本机 `go 1.26.8` 可用、`make` 不可用、无 socat/com0com、无 ARM gcc（Go 自带交叉编译不需要它）。
@@ -65,7 +67,7 @@
 
 ## 2. 目录结构
 
-### 2.1 源码主仓 `/e/meanshe/uart-mcp/`
+### 2.1 源码主仓 `{{REPO_ROOT}}/`
 
 ```
 uart-mcp/
@@ -94,7 +96,7 @@ uart-mcp/
     └── tests/          单元测试 + 进程内端到端 + stdout 纯净断言
 ```
 
-### 2.2 安装态 `/e/meanshe/arm-devtool-mcp/arm-devtool/tools/mcp/packages/uart-mcp/`
+### 2.2 安装态 `{{INSTALL_ROOT}}/arm-devtool/tools/mcp/packages/uart-mcp/`
 
 ```
 uart-mcp/
@@ -151,12 +153,12 @@ uart-mcp/
 ```ini
 # 优先级：环境变量 > 本文件 > 内置默认；支持 ${VAR} 展开、# 行注释。
 [port.console]
-port = COM13
+port = /dev/ttyUSB0
 baudrate = 1500000
-description = FriendlyWrt 板卡调试串口 CH340，登录 console
+description = ARM 板卡调试串口，登录 console
 
 [port.mcu]
-port = COM99
+port = /dev/ttyS1
 baudrate = 115200
 description = 示例串口，未接入时 uart_ports 标记 present=false
 ```
@@ -581,7 +583,7 @@ CLI flag：`--config`、`--log-level`（全局）；`serve`：`--http`、`--addr
 ### 13.1 门禁（§6.1 / §7 Step 1）
 
 ```bash
-cd /e/meanshe/uart-mcp/code
+cd "{{SRC_REPO}}"
 [ -z "$(gofmt -l .)" ] && go vet ./... && go test ./... && go test -race ./...
 ```
 
@@ -601,7 +603,7 @@ cd /e/meanshe/uart-mcp/code
 - `go version -m` 必须出现 `CGO_ENABLED=0` / `-trimpath=true` / `-buildmode=exe`，且 `GOOS/GOARCH/GOARM*` 与目录名一致。
 - 三份板端资产 **SHA256 必须互不相同**。
 - 版本注入 `-ldflags "-s -w -X .../internal/version.Version=... -X ...Commit -X ...BuildTime"`，CLI 与 serverInfo 共用一份来源。
-- **不采用** `/e/meanshe/ssh-mcp/code/build.sh` 的 4 平台参数集（无 `GOAMD64`/`GOARM64`/`-buildmode`、产物名带后缀），那是上游脚本，与接入规范不同。
+- **不采用** `{{REF_ROOT}}/ssh-mcp/code/build.sh` 的 4 平台参数集（无 `GOAMD64`/`GOARM64`/`-buildmode`、产物名带后缀），那是上游脚本，与接入规范不同。
 
 ### 13.3 投放与软链（§7 Step 4-6）
 
@@ -699,14 +701,14 @@ UTF-8 无 BOM、纯 LF、首行精确 `#!/usr/bin/env bash`、第二行注释说
 
 ### W5 真机验收（可选，需硬件）
 
-> 以下 W5 记录为 **v1.0 契约下的历史真机验收**，`uart_read` / `uart_at_presets` / `uart_rs485_config` 在 v2.0 已删除或合并；参数与硬件事实（COM13、1500000 8N1、CH340、FriendlyWrt）仍然有效。
+> 以下 W5 记录为 **v1.0 契约下的历史真机验收**，`uart_read` / `uart_at_presets` / `uart_rs485_config` 在 v2.0 已删除或合并；参数与硬件事实（{{SERIAL_PORT}}、1500000 8N1、USB-UART、{{BOARD_DISTRO}}）仍然有效；端口、账户、口令一律以变量占位。
 
-#### 已完成：COM13 只读冒烟（2026-11-16）
+#### 已完成：{{SERIAL_PORT}} 只读冒烟（2026-11-16）
 
-硬件 `COM13` = USB-SERIAL CH340（VID_1A86 / PID_7523）；参数 `1500000 / 8 / N / 1 / none / rs232`。
+硬件 `{{SERIAL_PORT}}` = USB-UART（VID/PID 视适配器而定）；参数 `1500000 / 8 / N / 1 / none / rs232`。
 方式：stdio MCP `tools/call` 调用交付二进制，全程**不向串口写任何字节**；跑了默认配置与显式 `--config` 两组场景。
 
-- [x] `uart_ports` 枚举到 COM13，`busy=false`；`backend=native-windows`，`rs485_capability=degraded`
+- [x] `uart_ports` 枚举到 {{SERIAL_PORT}}，`busy=false`；`backend=native-windows`，`rs485_capability=degraded`
 - [x] `uart_open` 成功，`settings` 回显 `1500000 / 8 / N / 1 / none`；`SetCommState` 后回读 DCB `BaudRate=1500000`，**驱动未静默降级**
 - [x] `uart_config` 空参纯查询 `changed=false`，stderr 中 `uart_settings_changed` 次数 0
 - [x] 会话生命周期：`uart_sessions` active 1 → `uart_close` → active 0；`bytes_rx=0 / bytes_tx=0`
@@ -723,26 +725,26 @@ W5 发现并修复：
 5. `SendInput.WaitMS` 的 int 零值使「未传」与「显式 0（不等）」不可区分，`waitMS == 0` 被改成默认值 1000 → 改为 `*int`，契约同步为「留空用默认、显式 0 不等」。
 6. `uart_read` 的 `duration_s` 在 §6.7 只写「等待秒数」，易误解为采集窗口；实为等待首字节的最长时间，收到任意字节即返回 → 补充 §6.7 语义与多次 read 拼接指引（行为沿用参考实现 `any` 语义，不改代码）。
 
-#### 已完成：COM13 登录交互（2026-11-16，用户授权写入）
+#### 已完成：{{SERIAL_PORT}} 登录交互（2026-11-16，用户授权写入）
 
-- [x] `uart_send` hex `0d`（回车，1 B）→ 响应 `\r\nFriendlyWrt login: `（21 B）
-- [x] `uart_send` text + `line_ending=cr`（`70690d`，3 B）→ 响应 `pi\r\nPassword: `（14 B）
+- [x] `uart_send` hex `0d`（回车，1 B）→ 响应 `\r\n{{BOARD_DISTRO}} login: `（21 B）
+- [x] `uart_send` text + `line_ending=cr`（账户 hex，3 B）→ 响应 `{{SERIAL_USER}}\r\nPassword: `（14 B）
 - [x] 提交口令后收到 `Login incorrect`，getty 重新打印 login 提示
 - [x] 由此确认 **1500000 8N1 双向收发、text/hex 两种负载、行尾编码、帧等待**全部在真机生效
 - [x] 会话已 `uart_close`，未留下登录态；stdout 非 JSON 噪音 0 条
-- [x] `pi / pi` 被拒是用户名不符：板卡是 **FriendlyWrt**（OpenWrt 系）。未二次猜测口令（避免触发 PAM 锁定）；用户提供 `root` 账户及对应口令后完整认证通过，见下节。
+- [x] `{{SERIAL_USER}}` 首次提交的账户不符：板卡是 **{{BOARD_DISTRO}}**（OpenWrt 系）。未二次猜测口令（避免触发 PAM 锁定）；用户提供 `{{SERIAL_USER}}` 账户及 `{{SERIAL_PASSWORD}}` 后完整认证通过，见下节。
 
-#### 已完成：root 账户完整认证与 shell 交互（2026-11-16，用户提供凭据）
+#### 已完成：{{SERIAL_USER}} 账户完整认证与 shell 交互（2026-11-16，用户提供凭据）
 
-先 `exit` 登出到 getty，回车唤醒 `FriendlyWrt login:`，再走完整认证序列；账户口令不写入文档、日志与结果文件。
+先 `exit` 登出到 getty，回车唤醒 `{{BOARD_DISTRO}} login:`，再走完整认证序列；账户口令不写入文档、日志与结果文件。
 
-- [x] `uart_send` hex `0d` → `\r\nFriendlyWrt login: `（21 B）；text + `line_ending=cr`（`726f6f740d`，5 B）→ `root\r\nPassword: `（16 B）
-- [x] 提交口令 → FriendlyWrt ASCII banner + `root@FriendlyWrt:~# `（1231 B），**凭据正确，认证成功**
-- [x] 登录后 `uname -a`（9 B）→ `Linux FriendlyWrt 6.1.141 #1 SMP Wed Jun  3 08:28:46 CST 2026 aarch64 GNU/Linux`，验证 shell 命令交互与输出读取
+- [x] `uart_send` hex `0d` → `\r\n{{BOARD_DISTRO}} login: `（21 B）；text + `line_ending=cr`（账户+\r 的 hex，5 B）→ `{{SERIAL_USER}}\r\nPassword: `（16 B）
+- [x] 提交口令 → {{BOARD_DISTRO}} ASCII banner + `{{SERIAL_USER}}@{{BOARD_DISTRO}}:~# `（1231 B），**凭据正确，认证成功**
+- [x] 登录后 `uname -a`（9 B）→ `Linux {{BOARD_DISTRO}} 6.1.141 #1 SMP Wed Jun  3 08:28:46 CST 2026 aarch64 GNU/Linux`，验证 shell 命令交互与输出读取
 - [x] `uart_read` 语义实证：`uname -a` 首轮只拿到终端回显 19 B，命令输出 132 B 留在缓冲由下一次 read 取走；交互输出需多次 read 拼接（§6.7 已澄清）
 - [x] `uart_send` 显式 `wait_ms=0` 全程 `response_bytes=0`，响应完整交给 `uart_read`
 - [x] `uart_close` 回显 `bytes_rx=1419 / bytes_tx=29`；`exit` 登出后未留下登录态；stdout 非 JSON 噪音 0 条
-- [x] 板卡事实：FriendlyWrt（OpenWrt 系），内核 `6.1.141`，`aarch64`；console 需账户认证，`root` 为有效用户
+- [x] 板卡事实：{{BOARD_DISTRO}}（OpenWrt 系），内核 `6.1.141`，`aarch64`；console 需账户认证，`{{SERIAL_USER}}` 为有效用户
 
 剩余（需硬件条件）：
 
