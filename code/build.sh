@@ -4,13 +4,20 @@
 # 用法：
 #   ./build.sh             门禁 + 六份编译 + 投放 + 软链 + SHA256 校验
 #   VERSION=1.2.0 ./build.sh
+#   REPO=<arm-devtool 仓库根目录> ./build.sh   # 兄弟仓库不在相邻目录时显式指定
 #
 # 产物：CGO_ENABLED=0 的单文件静态二进制，目标机不需要 Go / Python / Node 运行时。
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
-REPO="${REPO:-/e/meanshe/arm-devtool-mcp}"
+# 投放宿主根目录：REPO 显式指定优先，其次取与本仓相邻的兄弟检出；绝不写死某台机器的路径。
+DEFAULT_REPO="$(cd ../../arm-devtool-mcp 2>/dev/null && pwd || true)"
+REPO="${REPO:-$DEFAULT_REPO}"
+if [ -z "$REPO" ] || [ ! -d "$REPO/arm-devtool" ]; then
+  echo "错误：找不到 arm-devtool 仓库，请用 REPO=<arm-devtool 仓库根目录> 指定" >&2
+  exit 1
+fi
 CMD=./cmd/uart-mcp
 PKG=uart-mcp
 NAME=uart_mcp
